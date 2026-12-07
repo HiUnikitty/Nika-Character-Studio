@@ -3247,8 +3247,27 @@ ${cleanResponse}
 
 
 
-// 简化的API调用函数（不依赖按钮）
-async function callSimpleAPI(prompt, retryCount = 0) {
+// 简化的API调用函数（不依赖按钮；支持可选 options.signal 立即中止请求）
+async function callSimpleAPI(prompt, retryCountOrOptions = 0, extraOptions = {}) {
+    let retryCount = 0;
+    let options = extraOptions || {};
+    if (typeof retryCountOrOptions === 'object' && retryCountOrOptions !== null) {
+        options = retryCountOrOptions;
+        retryCount = Number(options.retryCount) || 0;
+    } else {
+        retryCount = Number(retryCountOrOptions) || 0;
+    }
+    const signal = options.signal || null;
+    const createAbortError = () => {
+        const abortErr = new Error('The operation was aborted.');
+        abortErr.name = 'AbortError';
+        abortErr.isAborted = true;
+        return abortErr;
+    };
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+
     const apiSettings = loadApiSettings();
     const provider = apiSettings.provider;
     const maxRetries = 3;
@@ -3493,8 +3512,19 @@ async function callSimpleAPI(prompt, retryCount = 0) {
             throw new Error(`不支持的提供商: ${provider}`);
     }
 
+    if (signal?.aborted) {
+        throw createAbortError();
+    }
+    if (signal) {
+        requestOptions = { ...requestOptions, signal };
+    }
+
     try {
         const response = await fetch(requestUrl, requestOptions);
+
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
 
         if (!response.ok) {
             const errorText = await response.text();
@@ -3505,8 +3535,22 @@ async function callSimpleAPI(prompt, retryCount = 0) {
                 if (retryCount < maxRetries) {
                     const delay = Math.pow(2, retryCount) * 1000; // 指数退避：1s, 2s, 4s
                     mylog(`遇到限流，${delay}ms后重试 (${retryCount + 1}/${maxRetries})`);
-                    await new Promise(resolve => setTimeout(resolve, delay));
-                    return callSimpleAPI(prompt, retryCount + 1);
+                    await new Promise((resolve, reject) => {
+                        if (signal?.aborted) return reject(createAbortError());
+                        const onAbort = () => {
+                            clearTimeout(timer);
+                            reject(createAbortError());
+                        };
+                        const timer = setTimeout(() => {
+                            if (signal) signal.removeEventListener('abort', onAbort);
+                            resolve();
+                        }, delay);
+                        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+                    });
+                    if (signal?.aborted) {
+                        throw createAbortError();
+                    }
+                    return callSimpleAPI(prompt, retryCount + 1, { ...options, signal });
                 } else {
                     throw new Error(`API限流：已达到最大重试次数。请等待几分钟后再试，或考虑升级到付费版本。`);
                 }
@@ -3516,6 +3560,9 @@ async function callSimpleAPI(prompt, retryCount = 0) {
         }
 
         const data = await response.json();
+        if (signal?.aborted) {
+            throw createAbortError();
+        }
 
         // 提取API用量数据（用于token统计和推荐阈值）
         if (data.usage && typeof data.usage.prompt_tokens === 'number') {
@@ -3549,7 +3596,10 @@ async function callSimpleAPI(prompt, retryCount = 0) {
         throw new Error('未知的API响应格式');
 
     } catch (networkError) {
-        if (networkError.message.includes('fetch')) {
+        if (signal?.aborted || networkError?.name === 'AbortError' || networkError?.isAborted) {
+            throw createAbortError();
+        }
+        if (networkError?.message && networkError.message.includes('fetch')) {
             throw new Error('网络连接失败，请检查网络设置');
         }
         throw networkError;

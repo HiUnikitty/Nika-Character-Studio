@@ -340,18 +340,28 @@ free_roam_checklist:
         currentIndex: 0,
         isProcessing: false,
         isPaused: false,
+        _abortController: null,
+        _abortReason: '',
+        _restartNote: '',
+        _runToken: 0,
+        _bgRevision: 0,
+        _lastBgChunkTitle: '',
+        _activeChunkIndex: -1,
+        extractPlot: true, // 是否在步骤 1 提取剧情章节细纲（关闭可大幅节省提取 Token）
         strictCategories: false,
         loreCategories: JSON.parse(JSON.stringify(NTC_DEFAULT_LORE_CATEGORIES)),
         extracted: {
             bookTitle: '',
             plot: { chapters: [] },
-            lore: {} // { categoryName: { entryName: { keywords: [], content: '' } } }
+            lore: {} // { categoryName: { entryName: { keywords: [], content: '', includeInWorldbook?: boolean } } }
         },
         framework: {
             cardName: '',
             creator: 'Nika Studio User',
             version: '1.0',
             firstMes: '',
+            includePlotInWorldbook: true,    // 是否将剧情大纲与动态切章引擎写入世界书
+            includeXiaobaixFramework: true,  // 是否注入小白X 2.0 变量与循环任务（关闭剧情大纲后可进一步关闭生成纯静态卡）
             maxActiveChars: 12000, // 动态字数窗口预算
             varUpdateChannel: 'inline_state', // 'inline_state' | 'plugin_updater'
             includeStatusHint: true,
@@ -372,6 +382,24 @@ free_roam_checklist:
             templates: getDefaultFrameworkTemplates()
         }
     };
+
+    function countLoreEntries(onlyIncluded = false) {
+        let count = 0;
+        Object.values(NTCState.extracted.lore || {}).forEach(entries => {
+            Object.values(entries || {}).forEach(item => {
+                if (!onlyIncluded || item?.includeInWorldbook !== false) count++;
+            });
+        });
+        return count;
+    }
+
+    function getIncludedChapters() {
+        return (NTCState.extracted.plot.chapters || []).filter(ch => ch && ch.includeInWorldbook !== false);
+    }
+
+    function approxTokens(chars) {
+        return Math.max(0, Math.round((Number(chars) || 0) / 1.8));
+    }
 
     // ==================== 5. 工具函数 ====================
     function escHtml(str) {
@@ -671,6 +699,48 @@ free_roam_checklist:
             : `🏷️ 【分类规则】：优先按上述启用分类提取 lore，也可根据小说题材补充贴切分类。`;
 
         const loreCategoriesSpec = buildLoreCategoriesSpecText(enabledCats);
+
+        // 纯设定模式（用户关闭了「提取剧情章节细纲」，仅提取世界观与人物设定，大幅省 Token）
+        if (NTCState.extractPlot === false) {
+            return `${langPrefix}你是顶尖的“小说转 SillyTavern 自由沙盒角色卡”设定架构师，正在处理原著的【第 1 块内容（开篇）】。
+本次用户已选择【纯设定提取模式】：**不需要提取剧情章节大纲（chapters 留空数组 [] 即可）**，请把全部精力集中在精准提炼原著的人物档案、世界观、舞台地点、势力、道具与核心规则上。
+
+========================================
+【一、设定世界书提取规范（lore）】
+========================================
+${loreCategoriesSpec}
+
+${catRule}
+
+⚠️ **格式硬性规定**：
+- lore 中每个条目的 \`content\` 必须严格使用 Markdown 双星号标题（\`**字段名**:\`）分段，便于后续 Patch-Agent 精准局部追加而不覆写失忆。
+- 严禁把作者后记、创作感言、致谢、版权页、出版商或作者本人作为角色或设定提取。
+- 严禁凭空编造原文未出现的人物或设定。
+
+========================================
+【二、输出标准 JSON 结构（严禁输出 Markdown 代码块标记或多余解释）】
+========================================
+{
+  "bookTitle": "根据原文识别的作品名称（若无法识别可留空）",
+  "chapters": [],
+  "lore": {
+    "角色详情": {
+      "角色全名": {
+        "keywords": ["全名", "别名"],
+        "content": "**名称**: 角色全名\\n**核心性格**: ...\\n**外貌与服装**: ..."
+      }
+    }
+  }
+}
+
+【本次阅读的原著开篇内容（${chunk.title}）】：
+---
+${chunk.content}
+---
+
+请直接输出严格合法的 JSON 对象：`;
+        }
+
         if (typeof PromptManager !== 'undefined') {
             return langPrefix + PromptManager.render('ntc_initial_extract', {
                 loreCategoriesSpec,
@@ -766,6 +836,82 @@ ${chunk.content}
         const catRule = NTCState.strictCategories
             ? `⚠️ 【严格分类约束】：所有设定类 action 的 category 必须限定在 [${catNames.join('、')}] 内！`
             : `🏷️ 【分类规则】：沿用已有分类或按需提炼贴切设定分类。`;
+
+        // 纯设定模式（跳过所有剧情类 action，大幅降低输出 Token）
+        if (NTCState.extractPlot === false) {
+            return `${langPrefix}你是专业的小说转卡 **Patch-Agent 纯设定增量维护专家**，正在处理原著第 ${chunkIndex + 1} 块内容（${chunk.title}）。
+本次用户已选择【纯设定提取模式】：**严禁输出任何剧情章节类指令**，仅针对新出现的角色、地点、势力、道具、世界观变化输出设定类增量补丁（若本块无新设定信息，直接输出 \`{"actions": []}\`）。
+
+========================================
+【核心铁律】
+========================================
+1. **设定世界书严禁覆写失忆**：
+   - 已有设定条目是前文积累的历史全貌，绝对禁止整篇覆盖重写！
+   - 追加角色新经历/新能力/新关系变化：使用 \`append_lore_field\`（在对应 \`**字段名**:\` 后追加）。
+   - 具体事实状态变迁（如换装、位置改变、真相揭露）：使用 \`replace_lore_text\` 局部替换。
+   - 仅当本块新登场前文未记录的新实体时，使用 \`add_lore\`（内容必须严格使用 \`**字段名**:\` 分段）。
+   - 出现新称呼/别名时，使用 \`add_lore_keywords\`。
+   - ${catRule}
+2. ⚠️ **过滤非正篇杂质**：若本块内容仅为作者后记、创作感言、致谢、版权信息，请直接输出 \`{"actions": []}\`。
+
+========================================
+【已启用设定分类规范参考】
+========================================
+${buildLoreCategoriesSpecText(enabledCats)}
+
+========================================
+【当前上下文】
+========================================
+【1. 上一块结尾片段（衔接用）】：
+---
+${lastEnding || '（无）'}
+---
+
+【2. 当前已有的设定世界书（严禁覆写抹除）】：
+${buildLoreCompactForPrompt()}
+
+【3. 本次阅读的新原著内容（${chunk.title}）】：
+---
+${chunk.content}
+---
+
+========================================
+【输出 Patch Actions JSON 格式规范（严禁代码块标记或多余文字）】
+========================================
+{
+  "actions": [
+    {
+      "type": "add_lore",
+      "category": "角色详情",
+      "entryName": "新角色全名",
+      "keywords": ["全名", "别名"],
+      "content": "**名称**: ...\\n**核心性格**: ..."
+    },
+    {
+      "type": "append_lore_field",
+      "category": "角色详情",
+      "entryName": "已有角色名",
+      "fieldName": "人际关系",
+      "text": "与XX结成同盟"
+    },
+    {
+      "type": "replace_lore_text",
+      "category": "角色详情",
+      "entryName": "已有角色名",
+      "searchText": "旧文本片段",
+      "replaceText": "更新后的文本片段"
+    },
+    {
+      "type": "add_lore_keywords",
+      "category": "角色详情",
+      "entryName": "已有角色名",
+      "keywords": ["新绰号"]
+    }
+  ]
+}
+
+请直接输出严格合法的 JSON 对象：`;
+        }
 
         if (typeof PromptManager !== 'undefined') {
             return langPrefix + PromptManager.render('ntc_patch_agent', {
@@ -955,6 +1101,7 @@ ${chunk.content}
             act,
             chapter,
             title: String(raw.title || `第${chapter}章`).trim(),
+            includeInWorldbook: raw.includeInWorldbook !== false,
             overview: {
                 meta: (ov.meta && typeof ov.meta === 'object') ? ov.meta : {},
                 phaseOrder: Array.isArray(ov.phaseOrder) && ov.phaseOrder.length
@@ -967,18 +1114,28 @@ ${chunk.content}
         };
     }
 
-    function applyInitialExtractionResult(parsed) {
+    function stampEntryVersion(obj, chunkTitle = '') {
+        if (!obj || typeof obj !== 'object') return;
+        obj._rev = (Number(obj._rev) || 0) + 1;
+        if (chunkTitle) obj._updatedByChunk = chunkTitle;
+    }
+
+    function applyInitialExtractionResult(parsed, chunkTitle = '') {
         if (parsed.bookTitle && !NTCState.extracted.bookTitle) {
             NTCState.extracted.bookTitle = String(parsed.bookTitle).trim();
         }
-        const chapters = Array.isArray(parsed.chapters) ? parsed.chapters : (parsed.plot?.chapters || []);
-        chapters.forEach((rawCh, idx) => {
-            const norm = normalizeChapterObj(rawCh, NTCState.extracted.plot.chapters.length + 1 + idx);
-            const exists = NTCState.extracted.plot.chapters.find(c => c.id === norm.id);
-            if (!exists) {
-                NTCState.extracted.plot.chapters.push(norm);
-            }
-        });
+        if (NTCState.extractPlot !== false) {
+            const chapters = Array.isArray(parsed.chapters) ? parsed.chapters : (parsed.plot?.chapters || []);
+            chapters.forEach((rawCh, idx) => {
+                const norm = normalizeChapterObj(rawCh, NTCState.extracted.plot.chapters.length + 1 + idx);
+                norm.includeInWorldbook = true;
+                const exists = NTCState.extracted.plot.chapters.find(c => c.id === norm.id);
+                if (!exists) {
+                    stampEntryVersion(norm, chunkTitle);
+                    NTCState.extracted.plot.chapters.push(norm);
+                }
+            });
+        }
 
         const allowedCats = NTCState.strictCategories ? new Set(getEnabledLoreCategories().map(c => c.name)) : null;
         const loreSrc = parsed.lore || {};
@@ -990,31 +1147,45 @@ ${chunk.content}
                 if (!val || typeof val !== 'object') return;
                 const kws = Array.isArray(val.keywords) ? val.keywords : (Array.isArray(val['关键词']) ? val['关键词'] : [entryName]);
                 const content = String(val.content ?? val['内容'] ?? '');
+                const prevRev = Number(NTCState.extracted.lore[cat][entryName]?._rev) || 0;
+                const prevIncluded = NTCState.extracted.lore[cat][entryName]?.includeInWorldbook;
                 NTCState.extracted.lore[cat][entryName] = {
                     keywords: Array.from(new Set(kws.map(String).filter(Boolean))),
-                    content
+                    content,
+                    includeInWorldbook: prevIncluded !== undefined ? prevIncluded : true,
+                    _rev: prevRev + 1,
+                    _updatedByChunk: chunkTitle || ''
                 };
             });
         });
     }
 
-    function applyPatchActions(parsed) {
+    function applyPatchActions(parsed, chunkTitle = '') {
         const actions = Array.isArray(parsed.actions) ? parsed.actions : [];
         // 容错：若 AI 偶发直接返回 { chapters, lore }，自动走初始化安全合并
         if (!actions.length && (parsed.chapters || parsed.lore)) {
-            applyInitialExtractionResult(parsed);
+            applyInitialExtractionResult(parsed, chunkTitle);
             return { plotUpdated: Boolean(parsed.chapters?.length), count: 1 };
         }
 
         const allowedCats = NTCState.strictCategories ? new Set(getEnabledLoreCategories().map(c => c.name)) : null;
         let plotUpdated = false;
         let appliedCount = 0;
+        const touchedInChunk = new Set();
+        const markTouched = (obj) => {
+            if (!obj || typeof obj !== 'object' || touchedInChunk.has(obj)) return;
+            touchedInChunk.add(obj);
+            stampEntryVersion(obj, chunkTitle);
+        };
 
         for (const act of actions) {
             if (!act || !act.type) continue;
             const type = act.type;
 
             // --- 剧情类 Patch ---
+            if (type === 'add_chapter' || type === 'add_phase' || type === 'append_scene' || type === 'update_scene' || type === 'update_chapter_overview') {
+                if (NTCState.extractPlot === false) continue;
+            }
             if (type === 'add_chapter' && act.chapter) {
                 const norm = normalizeChapterObj(act.chapter, NTCState.extracted.plot.chapters.length + 1);
                 const existing = NTCState.extracted.plot.chapters.find(c => c.id === norm.id);
@@ -1036,7 +1207,9 @@ ${chunk.content}
                     if (norm.overview.summary && !existing.overview.summary.includes(norm.overview.summary)) {
                         existing.overview.summary = (existing.overview.summary ? existing.overview.summary + '\n' : '') + norm.overview.summary;
                     }
+                    markTouched(existing);
                 } else {
+                    markTouched(norm);
                     NTCState.extracted.plot.chapters.push(norm);
                 }
                 plotUpdated = true;
@@ -1075,6 +1248,7 @@ ${chunk.content}
                         targetCh.overview.phaseOrder.push(np.name);
                     }
                 }
+                markTouched(targetCh);
                 plotUpdated = true;
                 appliedCount++;
                 continue;
@@ -1105,6 +1279,7 @@ ${chunk.content}
                     characters: Array.isArray(act.scene.characters) ? act.scene.characters.map(String) : [],
                     recap: String(act.scene.recap || act.scene.content || '').trim()
                 });
+                markTouched(targetCh);
                 plotUpdated = true;
                 appliedCount++;
                 continue;
@@ -1121,6 +1296,7 @@ ${chunk.content}
                             if (Array.isArray(act.addCharacters)) {
                                 sc.characters = Array.from(new Set([...sc.characters, ...act.addCharacters.map(String)]));
                             }
+                            markTouched(targetCh);
                             plotUpdated = true;
                             appliedCount++;
                             break;
@@ -1147,6 +1323,7 @@ ${chunk.content}
                     if (Array.isArray(act.phaseOrder) && act.phaseOrder.length) {
                         targetCh.overview.phaseOrder = act.phaseOrder.map(String);
                     }
+                    markTouched(targetCh);
                     plotUpdated = true;
                     appliedCount++;
                 }
@@ -1172,8 +1349,10 @@ ${chunk.content}
                     if (content && !catObj[existingKey].content.includes(content.slice(0, 40))) {
                         catObj[existingKey].content += '\n' + content;
                     }
+                    markTouched(catObj[existingKey]);
                 } else {
-                    catObj[name] = { keywords: Array.from(new Set(kws.filter(Boolean))), content };
+                    catObj[name] = { keywords: Array.from(new Set(kws.filter(Boolean))), content, includeInWorldbook: true };
+                    markTouched(catObj[name]);
                 }
                 appliedCount++;
             } else if (type === 'append_lore_field' || type === 'append_field') {
@@ -1184,8 +1363,10 @@ ${chunk.content}
                 if (!key) {
                     catObj[act.entryName] = {
                         keywords: [act.entryName],
-                        content: `**${fieldName}**: ${text}`
+                        content: `**${fieldName}**: ${text}`,
+                        includeInWorldbook: true
                     };
+                    markTouched(catObj[act.entryName]);
                 } else {
                     const content = catObj[key].content || '';
                     const fieldRe = new RegExp(`(\\*\\*${fieldName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\*\\*\\s*[:：][^\\n]*)`);
@@ -1194,6 +1375,7 @@ ${chunk.content}
                     } else {
                         catObj[key].content = (content ? content + '\n' : '') + `**${fieldName}**: ${text}`;
                     }
+                    markTouched(catObj[key]);
                 }
                 appliedCount++;
             } else if (type === 'replace_lore_text' || type === 'replace') {
@@ -1205,12 +1387,14 @@ ${chunk.content}
                     } else if (act.fieldName && act.replaceText) {
                         catObj[key].content = oldContent + `\n**${act.fieldName}更新**: ${act.replaceText}`;
                     }
+                    markTouched(catObj[key]);
                     appliedCount++;
                 }
             } else if (type === 'add_lore_keywords' || type === 'add_keywords') {
                 const key = findLoreEntryKey(catObj, act.entryName);
                 if (key && Array.isArray(act.keywords)) {
                     catObj[key].keywords = Array.from(new Set([...(catObj[key].keywords || []), ...act.keywords.map(String).filter(Boolean)]));
+                    markTouched(catObj[key]);
                     appliedCount++;
                 }
             } else if (type === 'delete_lore_field' || type === 'delete_field') {
@@ -1218,6 +1402,7 @@ ${chunk.content}
                 if (key && act.fieldName) {
                     const fieldRe = new RegExp(`^\\*\\*${String(act.fieldName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\*\\*\\s*[:：][^\\n]*\\n?`, 'gm');
                     catObj[key].content = (catObj[key].content || '').replace(fieldRe, '').trim();
+                    markTouched(catObj[key]);
                     appliedCount++;
                 }
             }
@@ -1227,8 +1412,9 @@ ${chunk.content}
     }
 
     // ==================== 8. 步骤2：小白X 2.0 角色卡框架组装引擎 ====================
-    function buildChapterManifest() {
-        const chapters = NTCState.extracted.plot.chapters || [];
+    function buildChapterManifest(onlyIncluded = true) {
+        const rawChapters = NTCState.extracted.plot.chapters || [];
+        const chapters = onlyIncluded ? rawChapters.filter(ch => ch && ch.includeInWorldbook !== false) : rawChapters;
         return chapters.map((ch, idx) => {
             const isLastChapter = idx === chapters.length - 1;
             const ovContent = renderChapterOverviewContent(ch, isLastChapter);
@@ -1892,7 +2078,10 @@ window.toastr?.success?.(tip);
     function assembleCharacterCard() {
         const fw = NTCState.framework;
         const tpls = fw.templates;
-        const manifest = buildChapterManifest();
+        const includePlotOpt = fw.includePlotInWorldbook !== false;
+        const manifest = includePlotOpt ? buildChapterManifest(true) : [];
+        const usePlotEngine = includePlotOpt && manifest.length > 0;
+        const useXiaobaix = usePlotEngine ? true : (fw.includeXiaobaixFramework !== false);
         const cardName = getBookBaseName();
         const isInlineChannel = fw.varUpdateChannel !== 'plugin_updater';
 
@@ -1919,49 +2108,51 @@ window.toastr?.success?.(tip);
             });
         };
 
-        // 1. 剧情大纲开始/结束包裹 + 全部章节总览与动态阶段条目（按主开场白起始章节 + 字数窗口决定初始启停）
+        // 1. 剧情大纲开始/结束包裹 + 全部已勾选章节总览与动态阶段条目（仅在启用剧情大纲引擎时写入）
         const greetings = ensureGreetingsState();
-        const primaryStartCh = (greetings[0]?.startChapterId
-            ? manifest.find(c => c.id === greetings[0].startChapterId)
-            : null) || manifest[0];
-        const initActiveSet = primaryStartCh
-            ? computeActivePlotEntries(manifest, primaryStartCh.act, primaryStartCh.chapter, primaryStartCh.phases[0]?.name || '', fw.maxActiveChars)
-            : new Set();
+        if (usePlotEngine) {
+            const primaryStartCh = (greetings[0]?.startChapterId
+                ? manifest.find(c => c.id === greetings[0].startChapterId)
+                : null) || manifest[0];
+            const initActiveSet = primaryStartCh
+                ? computeActivePlotEntries(manifest, primaryStartCh.act, primaryStartCh.chapter, primaryStartCh.phases[0]?.name || '', fw.maxActiveChars)
+                : new Set();
 
-        pushEntry({
-            comment: '1️⃣_剧情大纲开始',
-            content: '<剧情大纲>',
-            position: 0, order: 80, constant: true, selective: false, enabled: true
-        });
-
-        manifest.forEach((ch, idx) => {
-            const ord = 81 + Math.min(idx, 14);
             pushEntry({
-                comment: ch.overviewEntry,
-                content: ch.overviewContent,
-                position: 0, order: ord, constant: true, selective: false,
-                enabled: initActiveSet.has(ch.overviewEntry)
+                comment: '1️⃣_剧情大纲开始',
+                content: '<剧情大纲>',
+                position: 0, order: 80, constant: true, selective: false, enabled: true
             });
-            ch.phases.forEach(ph => {
+
+            manifest.forEach((ch, idx) => {
+                const ord = 81 + Math.min(idx, 14);
                 pushEntry({
-                    comment: ph.entry,
-                    content: ph.content,
+                    comment: ch.overviewEntry,
+                    content: ch.overviewContent,
                     position: 0, order: ord, constant: true, selective: false,
-                    enabled: initActiveSet.has(ph.entry)
+                    enabled: initActiveSet.has(ch.overviewEntry)
+                });
+                ch.phases.forEach(ph => {
+                    pushEntry({
+                        comment: ph.entry,
+                        content: ph.content,
+                        position: 0, order: ord, constant: true, selective: false,
+                        enabled: initActiveSet.has(ph.entry)
+                    });
                 });
             });
-        });
 
-        pushEntry({
-            comment: '1️⃣_剧情大纲结束',
-            content: '</剧情大纲>',
-            position: 0, order: 96, constant: true, selective: false, enabled: true
-        });
+            pushEntry({
+                comment: '1️⃣_剧情大纲结束',
+                content: '</剧情大纲>',
+                position: 0, order: 96, constant: true, selective: false, enabled: true
+            });
+        }
 
-        // 2. 提取出的设定类世界书条目（角色详情包裹 + 其余分类）
+        // 2. 提取出的已勾选设定类世界书条目（角色详情包裹 + 其余分类）
         const catMetaMap = new Map(NTCState.loreCategories.map(c => [c.name, c]));
         const charDetailEntries = NTCState.extracted.lore['角色详情'] || {};
-        const charNames = Object.keys(charDetailEntries);
+        const charNames = Object.keys(charDetailEntries).filter(n => charDetailEntries[n]?.includeInWorldbook !== false);
         if (charNames.length) {
             pushEntry({
                 comment: '_角色详情开始',
@@ -1988,23 +2179,25 @@ window.toastr?.success?.(tip);
             if (cat === '角色详情') return;
             const meta = catMetaMap.get(cat) || { triggerMode: 'keyword', position: 0, order: 210, depth: 4 };
             const isConst = meta.triggerMode === 'constant';
-            Object.entries(entries || {}).forEach(([name, item], idx) => {
-                pushEntry({
-                    comment: `1️⃣${cat} - ${name}`,
-                    keys: isConst ? [] : ((item.keywords && item.keywords.length) ? item.keywords : [name]),
-                    content: item.content || '',
-                    position: meta.position ?? 0,
-                    depth: meta.depth ?? 4,
-                    order: (meta.order ?? 210) + idx,
-                    constant: isConst,
-                    selective: !isConst,
-                    enabled: true
+            Object.entries(entries || {})
+                .filter(([, item]) => item && item.includeInWorldbook !== false)
+                .forEach(([name, item], idx) => {
+                    pushEntry({
+                        comment: `1️⃣${cat} - ${name}`,
+                        keys: isConst ? [] : ((item.keywords && item.keywords.length) ? item.keywords : [name]),
+                        content: item.content || '',
+                        position: meta.position ?? 0,
+                        depth: meta.depth ?? 4,
+                        order: (meta.order ?? 210) + idx,
+                        constant: isConst,
+                        selective: !isConst,
+                        enabled: true
+                    });
                 });
-            });
         });
 
         // 3. 通用 RP 稳定运行规则条目（区分全程常驻 / 主线期专属 / 自由模式接管）
-        const mainlineRuleEntries = ['1️⃣_剧情大纲开始', '1️⃣_剧情大纲结束'];
+        const mainlineRuleEntries = usePlotEngine ? ['1️⃣_剧情大纲开始', '1️⃣_剧情大纲结束'] : [];
         const freeRoamEntries = [];
 
         if (tpls.creationGuideline?.enabled) {
@@ -2014,7 +2207,7 @@ window.toastr?.success?.(tip);
                 position: 4, depth: 0, order: 700, constant: true, selective: false, enabled: true
             });
         }
-        if (tpls.plotProgressionRule?.enabled) {
+        if (usePlotEngine && tpls.plotProgressionRule?.enabled) {
             pushEntry({
                 comment: tpls.plotProgressionRule.name,
                 content: tpls.plotProgressionRule.content,
@@ -2022,7 +2215,7 @@ window.toastr?.success?.(tip);
             });
             mainlineRuleEntries.push(tpls.plotProgressionRule.name);
         }
-        if (tpls.outlinePerformanceRule?.enabled) {
+        if (usePlotEngine && tpls.outlinePerformanceRule?.enabled) {
             pushEntry({
                 comment: tpls.outlinePerformanceRule.name,
                 content: tpls.outlinePerformanceRule.content,
@@ -2030,7 +2223,7 @@ window.toastr?.success?.(tip);
             });
             mainlineRuleEntries.push(tpls.outlinePerformanceRule.name);
         }
-        if (tpls.extraThinkingChecklist?.enabled) {
+        if (usePlotEngine && tpls.extraThinkingChecklist?.enabled) {
             pushEntry({
                 comment: tpls.extraThinkingChecklist.name,
                 content: tpls.extraThinkingChecklist.content,
@@ -2042,15 +2235,17 @@ window.toastr?.success?.(tip);
             pushEntry({
                 comment: tpls.freeRoamGuideline.name,
                 content: tpls.freeRoamGuideline.content,
-                position: 4, depth: 0, order: 598, constant: true, selective: false, enabled: false
+                position: 4, depth: 0, order: 598, constant: true, selective: false,
+                enabled: !usePlotEngine // 自由沙盒模式直接开启
             });
             freeRoamEntries.push(tpls.freeRoamGuideline.name);
         }
-        if (tpls.freeRoamThinkingChecklist?.enabled) {
+        if (tpls.freeRoamThinkingChecklist?.enabled && (usePlotEngine || useXiaobaix)) {
             pushEntry({
                 comment: tpls.freeRoamThinkingChecklist.name,
                 content: tpls.freeRoamThinkingChecklist.content,
-                position: 4, depth: 0, order: 1, constant: true, selective: false, enabled: false
+                position: 4, depth: 0, order: 1, constant: true, selective: false,
+                enabled: !usePlotEngine // 自由沙盒模式直接开启
             });
             freeRoamEntries.push(tpls.freeRoamThinkingChecklist.name);
         }
@@ -2063,77 +2258,8 @@ window.toastr?.success?.(tip);
         }
 
         // 4. 小白X 2.0 变量展示条目 + 主线/自由模式变量更新规则条目
-        const currentVarMacro = isInlineChannel
-            ? '{{xbgetvar_yaml_idx::剧情数据}}'
-            : '{{xbgetvar::剧情数据}}';
-
-        const currentVarContent = `# 当前剧情与世界状态
-\`\`\`yaml
-${currentVarMacro}
-\`\`\`
-<varevent>
-[event.showStateErrors]
-condition: var(\`LWB_STATE_ERRORS\`) != val(\`\`)
-display: "
-【上回合状态更新反馈】
-{{getvar::LWB_STATE_ERRORS}}
-⚠️ 上回合状态更新存在格式或模板问题，请严格对照路径修正。
-"
-</varevent>`;
-
-        pushEntry({
-            comment: '1️⃣⚙当前变量',
-            content: currentVarContent,
-            position: 4, depth: 1, order: 8, constant: true, selective: false, enabled: true
-        });
-
-        const chapterRulesBody = `【最高优先级规则】
-- 若 \`剧情数据.章节.启用\` 为 false，表示已切入自由续写模式，禁止修改 \`剧情数据.章节\` 下的任何字段，仅正常维护世界、角色状态与关键线索。
-
-【字段更新规范】
-1. 剧情数据.章节.当前场景：严格按当前 <剧情大纲> 内的场景编号顺序（01→02→03...）推进；仅在剧情进入下一场景时更新，禁止跳跃或回溯。
-2. 剧情数据.章节.阶段：仅在当前阶段的全部场景演绎完毕后，按 <本章大纲总览> 的「阶段推进顺序」切换至下一阶段，并同步将 \`剧情数据.章节.当前场景\` 重置为新阶段的首个场景名。
-3. 剧情数据.章节.章号 / 剧情数据.章节.卷幕 / 终章收束：仅在本章全部阶段演绎完毕时推进至下一章（跨卷时卷幕 +1、章号重置为 1），系统会自动开启下一章对应的世界书大纲；若当前已处于全书最终章的最终阶段且原著主线正式收束，请将 \`剧情数据.章节.启用\` 设为 \`false\`，系统将自动卸载全部大纲与主线限制并切入自由续写模式。
-4. 剧情数据.世界：随剧情自然推进更新 \`天数\`、\`时间\`（HH:MM）、\`时段\`、\`地点\`、\`氛围\`。
-5. 剧情数据.角色状态.<角色全名>：首次与重要角色正式互动时按模板整体写入 \`{"状态":"在场","位置":"地点","好感":0,"备注":"简要近况"}\`，之后每回合仅修改变动字段（好感用 +N / -N 增减，范围 -100~100，单次最多变动 20；角色死亡或永久退场时将状态改为 "已死亡" 或 "已退场"）。
-6. 剧情数据.关键线索：获得核心线索或关键物品时追加，失效或用完时移除。`;
-
-        const stateSyntaxGuide = isInlineChannel
-            ? `\n\n【小白X 2.0 更新语法（正文末尾输出）】
-每次回复结束时，在末尾输出 \`<state>...</state>\` 块仅提交本回合实际发生的变化（无变化可省略）：
-- 设置值：\`路径: 值\`（注意冒号后必须有空格）
-- 数字加减：\`剧情数据.角色状态.角色名.好感: +5\`
-- 设负数：\`路径: (-10)\`
-- 数组追加：\`剧情数据.关键线索: +"新线索"\`
-- 数组按索引删除：\`剧情数据.关键线索[0]: null\`（参考上方 # [n]）
-- 新增角色状态对象（必须写全 4 个字段）：
-\`\`\`
-<state>
-剧情数据.章节.当前场景: "02-下一个场景"
-剧情数据.世界.时间: "09:30"
-剧情数据.角色状态.角色全名:
-  状态: "在场"
-  位置: "当前地点"
-  好感: 10
-  备注: "初次交谈"
-</state>
-\`\`\``
-            : `\n\n【小白X 2.0 独立变量更新器说明】
-请仅依据本回合正文实际发生的事实提交 JSON ops 变化；未变化字段不要提交；每条操作附带简短 reason 说明。当 \`剧情数据.章节.启用\` 为 false 时，仅更新世界、角色状态与关键线索。`;
-
-        const mainlineVarRuleComment = isInlineChannel ? '1️⃣⚙章节与变量更新规则' : '【小白X变量更新】章节与变量更新规则';
-        pushEntry({
-            comment: mainlineVarRuleComment,
-            content: chapterRulesBody + stateSyntaxGuide,
-            position: 4, depth: 0, order: 6, constant: true, selective: false,
-            enabled: isInlineChannel // 独立更新模式按官方规范保持关闭，由小白X更新器临时读取
-        });
-
-        if (isInlineChannel) {
-            mainlineRuleEntries.push(mainlineVarRuleComment);
-
-            const freeRoamVarRuleComment = '1️⃣⚙自由模式变量更新规则';
-            const freeRoamVarRuleContent = `【字段更新规范】
+        const freeRoamVarRuleComment = '1️⃣⚙自由模式变量更新规则';
+        const freeRoamVarRuleContent = `【字段更新规范】
 1. 剧情数据.世界：随互动自然推进更新 \`天数\`、\`时间\`（HH:MM）、\`时段\`、\`地点\`、\`氛围\`。
 2. 剧情数据.角色状态.<角色全名>：首次与重要角色正式互动时按模板整体写入 \`{"状态":"在场","位置":"地点","好感":0,"备注":"简要近况"}\`，之后每回合仅修改变动字段（好感用 +N / -N 增减，范围 -100~100，单次最多变动 20；角色死亡或永久退场时将状态改为 "已死亡" 或 "已退场"）。
 3. 剧情数据.关键线索：获得新线索或关键物品时追加，失效或用完时移除。
@@ -2157,18 +2283,100 @@ display: "
   备注: "近况记录"
 </state>
 \`\`\``;
+
+        if (useXiaobaix) {
+            const currentVarMacro = isInlineChannel
+                ? '{{xbgetvar_yaml_idx::剧情数据}}'
+                : '{{xbgetvar::剧情数据}}';
+
+            const currentVarContent = `# 当前剧情与世界状态
+\`\`\`yaml
+${currentVarMacro}
+\`\`\`
+<varevent>
+[event.showStateErrors]
+condition: var(\`LWB_STATE_ERRORS\`) != val(\`\`)
+display: "
+【上回合状态更新反馈】
+{{getvar::LWB_STATE_ERRORS}}
+⚠️ 上回合状态更新存在格式或模板问题，请严格对照路径修正。
+"
+</varevent>`;
+
             pushEntry({
-                comment: freeRoamVarRuleComment,
-                content: freeRoamVarRuleContent,
-                position: 4, depth: 0, order: 6, constant: true, selective: false,
-                enabled: false // 主线期关闭，自由模式自动开启
+                comment: '1️⃣⚙当前变量',
+                content: currentVarContent,
+                position: 4, depth: 1, order: 8, constant: true, selective: false, enabled: true
             });
-            freeRoamEntries.push(freeRoamVarRuleComment);
+
+            if (usePlotEngine) {
+                const chapterRulesBody = `【最高优先级规则】
+- 若 \`剧情数据.章节.启用\` 为 false，表示已切入自由续写模式，禁止修改 \`剧情数据.章节\` 下的任何字段，仅正常维护世界、角色状态与关键线索。
+
+【字段更新规范】
+1. 剧情数据.章节.当前场景：严格按当前 <剧情大纲> 内的场景编号顺序（01→02→03...）推进；仅在剧情进入下一场景时更新，禁止跳跃或回溯。
+2. 剧情数据.章节.阶段：仅在当前阶段的全部场景演绎完毕后，按 <本章大纲总览> 的「阶段推进顺序」切换至下一阶段，并同步将 \`剧情数据.章节.当前场景\` 重置为新阶段的首个场景名。
+3. 剧情数据.章节.章号 / 剧情数据.章节.卷幕 / 终章收束：仅在本章全部阶段演绎完毕时推进至下一章（跨卷时卷幕 +1、章号重置为 1），系统会自动开启下一章对应的世界书大纲；若当前已处于全书最终章的最终阶段且原著主线正式收束，请将 \`剧情数据.章节.启用\` 设为 \`false\`，系统将自动卸载全部大纲与主线限制并切入自由续写模式。
+4. 剧情数据.世界：随剧情自然推进更新 \`天数\`、\`时间\`（HH:MM）、\`时段\`、\`地点\`、\`氛围\`。
+5. 剧情数据.角色状态.<角色全名>：首次与重要角色正式互动时按模板整体写入 \`{"状态":"在场","位置":"地点","好感":0,"备注":"简要近况"}\`，之后每回合仅修改变动字段（好感用 +N / -N 增减，范围 -100~100，单次最多变动 20；角色死亡或永久退场时将状态改为 "已死亡" 或 "已退场"）。
+6. 剧情数据.关键线索：获得核心线索或关键物品时追加，失效或用完时移除。`;
+
+                const stateSyntaxGuide = isInlineChannel
+                    ? `\n\n【小白X 2.0 更新语法（正文末尾输出）】
+每次回复结束时，在末尾输出 \`<state>...</state>\` 块仅提交本回合实际发生的变化（无变化可省略）：
+- 设置值：\`路径: 值\`（注意冒号后必须有空格）
+- 数字加减：\`剧情数据.角色状态.角色名.好感: +5\`
+- 设负数：\`路径: (-10)\`
+- 数组追加：\`剧情数据.关键线索: +"新线索"\`
+- 数组按索引删除：\`剧情数据.关键线索[0]: null\`（参考上方 # [n]）
+- 新增角色状态对象（必须写全 4 个字段）：
+\`\`\`
+<state>
+剧情数据.章节.当前场景: "02-下一个场景"
+剧情数据.世界.时间: "09:30"
+剧情数据.角色状态.角色全名:
+  状态: "在场"
+  位置: "当前地点"
+  好感: 10
+  备注: "初次交谈"
+</state>
+\`\`\``
+                    : `\n\n【小白X 2.0 独立变量更新器说明】
+请仅依据本回合正文实际发生的事实提交 JSON ops 变化；未变化字段不要提交；每条操作附带简短 reason 说明。当 \`剧情数据.章节.启用\` 为 false 时，仅更新世界、角色状态与关键线索。`;
+
+                const mainlineVarRuleComment = isInlineChannel ? '1️⃣⚙章节与变量更新规则' : '【小白X变量更新】章节与变量更新规则';
+                pushEntry({
+                    comment: mainlineVarRuleComment,
+                    content: chapterRulesBody + stateSyntaxGuide,
+                    position: 4, depth: 0, order: 6, constant: true, selective: false,
+                    enabled: isInlineChannel // 独立更新模式按官方规范保持关闭，由小白X更新器临时读取
+                });
+
+                if (isInlineChannel) {
+                    mainlineRuleEntries.push(mainlineVarRuleComment);
+                    pushEntry({
+                        comment: freeRoamVarRuleComment,
+                        content: freeRoamVarRuleContent,
+                        position: 4, depth: 0, order: 6, constant: true, selective: false,
+                        enabled: false // 主线期关闭，自由模式自动开启
+                    });
+                    freeRoamEntries.push(freeRoamVarRuleComment);
+                }
+            } else {
+                // 纯自由沙盒 + 小白X 2.0 变量追踪模式：直接启用自由模式变量规则
+                pushEntry({
+                    comment: isInlineChannel ? freeRoamVarRuleComment : '【小白X变量更新】自由模式变量更新规则',
+                    content: freeRoamVarRuleContent,
+                    position: 4, depth: 0, order: 6, constant: true, selective: false,
+                    enabled: isInlineChannel
+                });
+            }
         }
 
         // 5. 小白X 循环任务（extensions['xiaobaix-tasks'].tasks）
-        const xiaobaixTasks = [
-            {
+        const xiaobaixTasks = [];
+        if (usePlotEngine) {
+            xiaobaixTasks.push({
                 id: 'ntc_chapter_mgr_' + Date.now(),
                 name: '章节管理器与状态初始化',
                 commands: generateXiaobaixManagerTaskCode(manifest, fw.maxActiveChars, greetings, {
@@ -2181,50 +2389,97 @@ display: "
                 disabled: false,
                 buttonActivated: false,
                 createdAt: new Date().toISOString()
-            }
-        ];
+            });
 
-        if (fw.includeManualButtons) {
-            xiaobaixTasks.push(
-                {
-                    id: 'ntc_show_progress_' + (Date.now() + 1),
-                    name: '📖 查看剧情进度',
-                    commands: generateProgressButtonTaskCode(manifest),
-                    interval: 0,
-                    floorType: 'all',
-                    triggerTiming: 'after_ai',
-                    disabled: false,
-                    buttonActivated: true,
-                    createdAt: new Date().toISOString()
-                },
-                {
-                    id: 'ntc_next_stage_' + (Date.now() + 2),
-                    name: '⏭️ 手动推进阶段/章',
-                    commands: generateNextStageButtonTaskCode(manifest),
-                    interval: 0,
-                    floorType: 'all',
-                    triggerTiming: 'after_ai',
-                    disabled: false,
-                    buttonActivated: true,
-                    createdAt: new Date().toISOString()
-                },
-                {
-                    id: 'ntc_toggle_freeroam_' + (Date.now() + 3),
-                    name: '🕊️ 切换自由/主线',
-                    commands: generateToggleFreeRoamButtonTaskCode(manifest),
-                    interval: 0,
-                    floorType: 'all',
-                    triggerTiming: 'after_ai',
-                    disabled: false,
-                    buttonActivated: true,
-                    createdAt: new Date().toISOString()
-                }
-            );
+            if (fw.includeManualButtons) {
+                xiaobaixTasks.push(
+                    {
+                        id: 'ntc_show_progress_' + (Date.now() + 1),
+                        name: '📖 查看剧情进度',
+                        commands: generateProgressButtonTaskCode(manifest),
+                        interval: 0,
+                        floorType: 'all',
+                        triggerTiming: 'after_ai',
+                        disabled: false,
+                        buttonActivated: true,
+                        createdAt: new Date().toISOString()
+                    },
+                    {
+                        id: 'ntc_next_stage_' + (Date.now() + 2),
+                        name: '⏭️ 手动推进阶段/章',
+                        commands: generateNextStageButtonTaskCode(manifest),
+                        interval: 0,
+                        floorType: 'all',
+                        triggerTiming: 'after_ai',
+                        disabled: false,
+                        buttonActivated: true,
+                        createdAt: new Date().toISOString()
+                    },
+                    {
+                        id: 'ntc_toggle_freeroam_' + (Date.now() + 3),
+                        name: '🕊️ 切换自由/主线',
+                        commands: generateToggleFreeRoamButtonTaskCode(manifest),
+                        interval: 0,
+                        floorType: 'all',
+                        triggerTiming: 'after_ai',
+                        disabled: false,
+                        buttonActivated: true,
+                        createdAt: new Date().toISOString()
+                    }
+                );
+            }
+        } else if (useXiaobaix) {
+            // 自由沙盒模式：仅注入轻量世界/角色状态变量初始化脚本（无剧情大纲限制）
+            const freeRoamInitScript = `// 自由沙盒模式 · 小白X 2.0 轻量世界/角色状态初始化（由妮卡角色工作室生成）
+/xbjs \`\`\`js
+const initStateText = ${JSON.stringify(
+`剧情数据:
+  章节:
+    启用: false
+  世界:
+    天数: 1
+    时间: "08:00"
+    时段: "清晨"
+    地点: "初始舞台"
+    氛围: "自由探索"
+  角色状态: {}
+  关键线索: []`
+)};
+async function initFreeState() {
+  try {
+    const ctx = window.SillyTavern?.getContext?.();
+    const chat = ctx?.chat || [];
+    if (!chat.length) return;
+    const mes0 = chat[0];
+    if (mes0?.variables?.[0]?.剧情数据) return;
+    if (typeof window.STscript === 'function') {
+      await window.STscript('/xbsetvar 剧情数据 ' + JSON.stringify({
+        章节: { 启用: false },
+        世界: { 天数: 1, 时间: '08:00', 时段: '清晨', 地点: '初始舞台', 氛围: '自由探索' },
+        角色状态: {},
+        关键线索: []
+      }));
+    }
+  } catch (e) {}
+}
+initFreeState();
+\`\`\``;
+            xiaobaixTasks.push({
+                id: 'ntc_freeroam_init_' + Date.now(),
+                name: '自由模式状态变量初始化',
+                commands: freeRoamInitScript,
+                interval: 1,
+                floorType: 'all',
+                triggerTiming: 'chat_changed',
+                disabled: false,
+                buttonActivated: false,
+                createdAt: new Date().toISOString()
+            });
         }
 
         // 6. 正则脚本（正文 <state> 通道必备隐藏正则）
         const regexScripts = [];
-        if (isInlineChannel) {
+        if (useXiaobaix && isInlineChannel) {
             regexScripts.push({
                 id: 'ntc_hide_state_' + Date.now(),
                 scriptName: '隐藏小白X状态块',
@@ -2256,15 +2511,33 @@ display: "
             .map(g => (g.content || '').trim() || buildFallbackGreeting(g.startChapterId))
             .filter(Boolean);
 
+        const modeDescText = usePlotEngine
+            ? `基于小白X 2.0 动态章节与终章自由续写引擎，共 ${manifest.length} 章、${worldbook.length} 条世界书、${1 + alternateGreetings.length} 个开场`
+            : (useXiaobaix
+                ? `自由沙盒模式（不含剧情大纲限制，保留小白X 2.0 世界/角色状态追踪），共 ${worldbook.length} 条世界书、${1 + alternateGreetings.length} 个开场`
+                : `纯静态原著设定角色卡（无插件依赖、不含剧情大纲限制），共 ${worldbook.length} 条世界书、${1 + alternateGreetings.length} 个开场`);
+
+        const cardTags = usePlotEngine
+            ? ['小说转剧情卡', '小白X2.0', '动态章节', '自由续写']
+            : (useXiaobaix
+                ? ['小说转剧情卡', '小白X2.0', '自由沙盒']
+                : ['小说转剧情卡', '纯设定卡', '自由沙盒']);
+
+        const creatorNotes = usePlotEngine
+            ? `由妮卡角色工作室「小说转剧情卡」自动生成（小白X 2.0 适配）。\n使用说明：\n1. 在 SillyTavern 中安装并启用 LittleWhiteBox（小白X）扩展；\n2. 扩展设置 → 小白X → 数据互动 → 变量管理选择「2.0 (state)」；\n3. 扩展设置 → 小白X → 循环任务 → 勾选「启用循环任务」；\n4. 新建聊天即可自动初始化并动态切换章节世界书；主线终章完结后自动卸载全部大纲限制切入自由续写模式，亦可随时点击「🕊️ 切换自由/主线」手动切换！`
+            : (useXiaobaix
+                ? `由妮卡角色工作室「小说转剧情卡」生成（自由沙盒模式 · 小白X 2.0 变量追踪）。\n未写入剧情章节大纲，可在原著世界观与人物设定下完全自由展开剧情！`
+                : `由妮卡角色工作室「小说转剧情卡」生成（纯静态设定世界书角色卡）。\n无需安装任何额外插件，直接导入 SillyTavern 即可自由畅玩！`);
+
         return {
             name: cardName,
-            description: `《${cardName}》互动剧情角色卡（由妮卡角色工作室「小说转剧情卡」生成，基于小白X 2.0 动态章节与终章自由续写引擎，共 ${manifest.length} 章、${worldbook.length} 条世界书、${1 + alternateGreetings.length} 个开场）。`,
+            description: `《${cardName}》互动角色卡（由妮卡角色工作室「小说转剧情卡」生成，${modeDescText}）。`,
             first_mes: firstMes,
             alternate_greetings: alternateGreetings,
             avatar: null,
             personality: '',
             scenario: `《${cardName}》原著世界舞台。`,
-            tags: ['小说转剧情卡', '小白X2.0', '动态章节', '自由续写'],
+            tags: cardTags,
             internalTags: [],
             worldbook,
             regex_scripts: regexScripts,
@@ -2272,7 +2545,7 @@ display: "
             character_version: fw.version || '1.0',
             lastUsed: Date.now(),
             mes_example: '',
-            creator_notes: `由妮卡角色工作室「小说转剧情卡」自动生成（小白X 2.0 适配）。\n使用说明：\n1. 在 SillyTavern 中安装并启用 LittleWhiteBox（小白X）扩展；\n2. 扩展设置 → 小白X → 数据互动 → 变量管理选择「2.0 (state)」；\n3. 扩展设置 → 小白X → 循环任务 → 勾选「启用循环任务」；\n4. 新建聊天即可自动初始化并动态切换章节世界书；主线终章完结后自动卸载全部大纲限制切入自由续写模式，亦可随时点击「🕊️ 切换自由/主线」手动切换！`,
+            creator_notes: creatorNotes,
             system_prompt: '',
             post_history_instructions: '',
             gender: '',
@@ -2287,6 +2560,7 @@ display: "
                 fileName: NTCState.fileName,
                 chunks: NTCState.chunks,
                 currentIndex: NTCState.currentIndex,
+                extractPlot: NTCState.extractPlot !== false,
                 strictCategories: NTCState.strictCategories,
                 extracted: NTCState.extracted,
                 framework: NTCState.framework
@@ -2304,10 +2578,12 @@ display: "
                 NTCState.loreCategories = savedCats;
             }
             const ws = await NovelToCardDB.getState('workspace');
-            if (ws && (ws.chunks?.length || ws.extracted?.plot?.chapters?.length)) {
+            const hasSavedLore = ws?.extracted?.lore && Object.values(ws.extracted.lore).some(o => Object.keys(o || {}).length > 0);
+            if (ws && (ws.chunks?.length || ws.extracted?.plot?.chapters?.length || hasSavedLore)) {
                 NTCState.fileName = ws.fileName || '';
                 NTCState.chunks = ws.chunks || [];
                 NTCState.currentIndex = ws.currentIndex || 0;
+                NTCState.extractPlot = ws.extractPlot !== false;
                 NTCState.strictCategories = Boolean(ws.strictCategories);
                 if (ws.extracted) NTCState.extracted = ws.extracted;
                 if (ws.framework) {
@@ -2327,9 +2603,70 @@ display: "
         }
     }
 
-    // ==================== 10. 主提取处理循环（含断点、超限分裂、历史快照） ====================
+    // 立即中止并彻底丢弃正在进行的 Patch-Agent 生成，同时保存进度
+    async function pauseExtraction() {
+        const en = ntcIsEn();
+        NTCState.isPaused = true;
+        NTCState._abortReason = 'USER_PAUSE';
+        NTCState._restartNote = '';
+        // 递增运行令牌，确保任何迟到响应都无法写回状态
+        NTCState._runToken = (NTCState._runToken || 0) + 1;
+
+        const ac = NTCState._abortController;
+        NTCState._abortController = null;
+        if (ac) {
+            try { ac.abort('USER_PAUSE'); } catch (_) {}
+        }
+
+        // 将所有进行中的块立即回滚为 pending，丢弃未完成输出
+        let discardedTitle = '';
+        NTCState.chunks.forEach(c => {
+            if (c.status === 'processing') {
+                if (!discardedTitle) discardedTitle = c.title || '';
+                c.status = 'pending';
+                c.error = '';
+            }
+        });
+        NTCState._activeChunkIndex = -1;
+        NTCState.isProcessing = false;
+
+        updateProgressStatus(en
+            ? `⏸️ Paused & saved immediately. Discarded in-flight generation${discardedTitle ? ` (${discardedTitle})` : ''}.`
+            : `⏸️ 已立即暂停并保存进度（已彻底丢弃正在进行的生成${discardedTitle ? `：${discardedTitle}` : ''}）。`);
+        renderProcessingUI();
+        if (typeof updateOpenModalActionButtons === 'function') updateOpenModalActionButtons();
+        await saveProgressToDB();
+    }
+
+    // 保存修改后立即以当前世界书最新状态重跑当前生成（或按需启动下一轮生成）
+    function triggerRestartActiveGeneration(summaryLabel = '', startIfPaused = false) {
+        const en = ntcIsEn();
+        const label = summaryLabel || (en ? 'worldbook edit' : '世界书条目修改');
+        if (NTCState.isProcessing) {
+            NTCState._restartNote = label;
+            if (NTCState._abortController) {
+                NTCState._abortReason = 'USER_EDIT_RESTART';
+                updateProgressStatus(en
+                    ? `🔄 Edit saved (${label}). Discarding stale generation and restarting current chunk immediately...`
+                    : `🔄 已保存修改（${label}），正立即丢弃旧生成并以最新世界书重跑当前分块...`);
+                try { NTCState._abortController.abort('USER_EDIT_RESTART'); } catch (_) {}
+                return 'restarted';
+            }
+            // 正处于两块切换间隙：下一轮分块会自动读取刚保存的最新世界书
+            return 'queued_next';
+        }
+        if (startIfPaused && NTCState.chunks.some(c => c.status !== 'done')) {
+            NTCState._restartNote = label;
+            runExtractionLoop();
+            return 'started';
+        }
+        return 'saved';
+    }
+
+    // ==================== 10. 主提取处理循环（含立即中止、修改重跑、断点、超限分裂、历史快照） ====================
     async function runExtractionLoop() {
         if (NTCState.isProcessing) return;
+        const en = ntcIsEn();
 
         // 若队列为空，但用户已导入 EPUB 或 TXT，自动一键归并载入队列后再开始，彻底杜绝“点了没反应”
         if (!NTCState.chunks.length) {
@@ -2342,59 +2679,98 @@ display: "
                     splitBySizeAndPrepare();
                 }
             } else {
-                alert('请先在上方导入 TXT 或 EPUB 小说文件！');
+                alert(en ? 'Please import a TXT or EPUB novel file first!' : '请先在上方导入 TXT 或 EPUB 小说文件！');
                 return;
             }
         }
 
         if (!NTCState.chunks.length) {
-            alert('当前队列为空，请先导入小说文件或勾选有效章节！');
+            alert(en ? 'The chunk queue is empty. Please import a novel or select valid chapters first!' : '当前队列为空，请先导入小说文件或勾选有效章节！');
             return;
         }
         if (NTCState.chunks.every(c => c.status === 'done')) {
-            if (!confirm('当前队列中的全部章节均已提取完成，是否直接前往「第二步：注入小白X框架」？')) return;
+            if (!confirm(en ? 'All chunks in the queue are already done. Go to Step 2 now?' : '当前队列中的全部章节均已提取完成，是否直接前往「第二步：注入小白X框架」？')) return;
             switchStep(2);
             return;
         }
+
+        const myRunToken = ++NTCState._runToken;
         NTCState.isProcessing = true;
         NTCState.isPaused = false;
+        NTCState._abortReason = '';
         renderProcessingUI();
+        if (typeof updateOpenModalActionButtons === 'function') updateOpenModalActionButtons();
 
         try {
             for (let i = 0; i < NTCState.chunks.length; i++) {
-                if (NTCState.isPaused) {
-                    updateProgressStatus(`⏸️ 已暂停于第 ${i + 1}/${NTCState.chunks.length} 块，进度已自动保存。`);
+                if (NTCState.isPaused || NTCState._runToken !== myRunToken) {
+                    if (NTCState._runToken === myRunToken) {
+                        updateProgressStatus(en
+                            ? `⏸️ Paused at chunk ${i + 1}/${NTCState.chunks.length}. Progress saved.`
+                            : `⏸️ 已暂停于第 ${i + 1}/${NTCState.chunks.length} 块，进度已自动保存。`);
+                    }
                     break;
                 }
                 const chunk = NTCState.chunks[i];
                 if (chunk.status === 'done') continue;
 
                 NTCState.currentIndex = i;
+                NTCState._activeChunkIndex = i;
                 chunk.status = 'processing';
                 chunk.error = '';
                 renderProcessingUI();
-                updateProgressStatus(`🧠 Patch-Agent 正在精细提取第 ${i + 1}/${NTCState.chunks.length} 块：${chunk.title} ...`);
 
-                const isFirst = i === 0 && NTCState.extracted.plot.chapters.length === 0;
+                const restartLabel = NTCState._restartNote || '';
+                NTCState._restartNote = '';
+                updateProgressStatus(restartLabel
+                    ? (en
+                        ? `🔄 Applied edit (${restartLabel}) — regenerating chunk ${i + 1}/${NTCState.chunks.length}: ${chunk.title} with latest worldbook...`
+                        : `🔄 已应用修改（${restartLabel}），正以最新世界书状态重新生成第 ${i + 1}/${NTCState.chunks.length} 块：${chunk.title} ...`)
+                    : (en
+                        ? `🧠 Patch-Agent extracting chunk ${i + 1}/${NTCState.chunks.length}: ${chunk.title} ...`
+                        : `🧠 Patch-Agent 正在精细提取第 ${i + 1}/${NTCState.chunks.length} 块：${chunk.title} ...`));
+
+                const isFirst = i === 0 && NTCState.extracted.plot.chapters.length === 0 && countLoreEntries(false) === 0;
                 const lastEnding = i > 0 ? String(NTCState.chunks[i - 1].content || '').slice(-500) : '';
                 const prompt = isFirst
                     ? buildInitialExtractionPrompt(chunk)
                     : buildPatchAgentPrompt(chunk, i, lastEnding);
 
+                const ac = new AbortController();
+                NTCState._abortController = ac;
+                NTCState._abortReason = '';
+
                 try {
-                    const response = await callSimpleAPI(prompt);
+                    const response = await callSimpleAPI(prompt, { signal: ac.signal });
+
+                    // 防御：等待响应期间若已被用户暂停或修改重跑中止，彻底丢弃本次结果！
+                    if (ac.signal.aborted || NTCState._runToken !== myRunToken || NTCState.isPaused) {
+                        if (chunk.status === 'processing') {
+                            chunk.status = 'pending';
+                            chunk.error = '';
+                        }
+                        if (NTCState._runToken === myRunToken && NTCState._abortReason === 'USER_EDIT_RESTART' && !NTCState.isPaused) {
+                            NTCState._abortReason = '';
+                            i--;
+                            continue;
+                        }
+                        break;
+                    }
+
                     const parsed = cleanAndParseJson(response);
 
                     if (isFirst) {
-                        applyInitialExtractionResult(parsed);
+                        applyInitialExtractionResult(parsed, chunk.title);
                     } else {
-                        const res = applyPatchActions(parsed);
-                        if (!res.plotUpdated) {
+                        const res = applyPatchActions(parsed, chunk.title);
+                        if (NTCState.extractPlot !== false && !res.plotUpdated) {
                             // 兜底：若模型忘记输出剧情补丁，记录提示但不中断
                             console.warn(`[小说转卡] 第 ${i + 1} 块未检测到剧情 action，尝试追加摘要保护`);
                         }
                     }
 
+                    NTCState._bgRevision = (NTCState._bgRevision || 0) + 1;
+                    NTCState._lastBgChunkTitle = chunk.title || `#${i + 1}`;
                     chunk.status = 'done';
                     await NovelToCardDB.addHistory({
                         chunkIndex: i,
@@ -2404,7 +2780,25 @@ display: "
                     await saveProgressToDB();
                     renderExtractionPreview();
                     renderProcessingUI();
+                    if (typeof refreshOpenModalConflictNotice === 'function') {
+                        refreshOpenModalConflictNotice();
+                    }
                 } catch (err) {
+                    const isAborted = ac.signal.aborted || err?.name === 'AbortError' || err?.isAborted;
+                    if (isAborted || NTCState._runToken !== myRunToken) {
+                        // 彻底丢弃正在进行中的输出，将当前分块恢复为 pending
+                        if (chunk.status === 'processing') {
+                            chunk.status = 'pending';
+                            chunk.error = '';
+                        }
+                        if (NTCState._runToken === myRunToken && NTCState._abortReason === 'USER_EDIT_RESTART' && !NTCState.isPaused) {
+                            NTCState._abortReason = '';
+                            i--; // 立即用最新世界书状态重跑本块
+                            continue;
+                        }
+                        break;
+                    }
+
                     const msg = err?.message || String(err);
                     console.error(`[小说转卡] 第 ${i + 1} 块处理失败:`, err);
 
@@ -2425,7 +2819,9 @@ display: "
                         };
                         NTCState.chunks.splice(i, 1, partA, partB);
                         await saveProgressToDB();
-                        updateProgressStatus(`🔀 检测到上下文超限，已将「${chunk.title}」自动拆分为两块重试...`);
+                        updateProgressStatus(en
+                            ? `🔀 Context limit detected; split "${chunk.title}" into two halves and retrying...`
+                            : `🔀 检测到上下文超限，已将「${chunk.title}」自动拆分为两块重试...`);
                         i--; // 重新处理当前索引（partA）
                         continue;
                     }
@@ -2434,20 +2830,38 @@ display: "
                     chunk.error = msg;
                     await saveProgressToDB();
                     renderProcessingUI();
+                } finally {
+                    if (NTCState._abortController === ac) {
+                        NTCState._abortController = null;
+                    }
                 }
             }
 
-            if (!NTCState.isPaused) {
+            if (NTCState._runToken === myRunToken && !NTCState.isPaused) {
                 const failedCount = NTCState.chunks.filter(c => c.status === 'failed').length;
                 if (failedCount > 0) {
-                    updateProgressStatus(`⚠️ 提取结束，有 ${failedCount} 个分块失败，可点击「🔧 重试失败块」单独修复。`);
+                    updateProgressStatus(en
+                        ? `⚠️ Extraction finished with ${failedCount} failed chunk(s). Click "Retry Failed" to repair.`
+                        : `⚠️ 提取结束，有 ${failedCount} 个分块失败，可点击「🔧 重试失败块」单独修复。`);
                 } else {
-                    updateProgressStatus(`✅ 全部 ${NTCState.chunks.length} 块提取完成！共生成 ${NTCState.extracted.plot.chapters.length} 个剧情章节，可进入「步骤 2」注入小白X框架。`);
+                    const loreCnt = countLoreEntries(false);
+                    updateProgressStatus(NTCState.extractPlot === false
+                        ? (en
+                            ? `✅ All ${NTCState.chunks.length} lore-only chunks done! Extracted ${loreCnt} worldbook entries.`
+                            : `✅ 全部 ${NTCState.chunks.length} 块纯设定提取完成！共提取 ${loreCnt} 条世界书设定，可进入「步骤 2」打包自由沙盒卡。`)
+                        : (en
+                            ? `✅ All ${NTCState.chunks.length} chunks done! Extracted ${NTCState.extracted.plot.chapters.length} chapters & ${loreCnt} lore entries.`
+                            : `✅ 全部 ${NTCState.chunks.length} 块提取完成！共生成 ${NTCState.extracted.plot.chapters.length} 个剧情章节、${loreCnt} 条设定，可进入「步骤 2」打包角色卡。`));
                 }
             }
         } finally {
-            NTCState.isProcessing = false;
-            renderProcessingUI();
+            if (NTCState._runToken === myRunToken) {
+                NTCState.isProcessing = false;
+                NTCState._activeChunkIndex = -1;
+                NTCState._abortController = null;
+                renderProcessingUI();
+                if (typeof updateOpenModalActionButtons === 'function') updateOpenModalActionButtons();
+            }
         }
     }
 
@@ -2475,6 +2889,18 @@ display: "
         const container = document.getElementById('ntc-categories-list');
         if (!container) return;
         const en = ntcIsEn();
+        const extractPlotCb = document.getElementById('ntc-extract-plot');
+        if (extractPlotCb) extractPlotCb.checked = NTCState.extractPlot !== false;
+        const extractPlotHint = document.getElementById('ntc-extract-plot-hint');
+        if (extractPlotHint) {
+            extractPlotHint.textContent = NTCState.extractPlot !== false
+                ? (en
+                    ? 'Extract chapter outlines & scenes alongside lore (for dynamic chapter progression; you can still uncheck chapters later).'
+                    : '同时提取剧情章节细纲与设定世界书（支持动态章节推进；后续仍可在预览区或步骤 2 手动取消记入世界书）。')
+                : (en
+                    ? 'Lore-only mode: skips plot chapter analysis to save 50%–70% extraction tokens, ideal for free-roam sandbox cards.'
+                    : '纯设定提取模式：跳过全部剧情章节分析，预计节省 50%~70% 提取 Token，适合高自由度沙盒角色卡。');
+        }
         const strictCb = document.getElementById('ntc-strict-categories');
         if (strictCb) strictCb.checked = NTCState.strictCategories;
 
@@ -2541,8 +2967,8 @@ display: "
         if (pauseBtn) pauseBtn.style.display = NTCState.isProcessing ? 'inline-block' : 'none';
         if (retryBtn) retryBtn.style.display = (!NTCState.isProcessing && failed > 0) ? 'inline-block' : 'none';
         if (step2Btn) {
-            const hasChapters = (NTCState.extracted.plot.chapters || []).length > 0;
-            step2Btn.classList.toggle('ready', hasChapters);
+            const hasContent = (NTCState.extracted.plot.chapters || []).length > 0 || countLoreEntries(false) > 0;
+            step2Btn.classList.toggle('ready', hasContent);
         }
 
         const queueEl = document.getElementById('ntc-chunk-queue');
@@ -2566,18 +2992,44 @@ display: "
         if (!container) return;
         const en = ntcIsEn();
         const chapters = NTCState.extracted.plot.chapters || [];
+        const includedChCount = chapters.filter(c => c && c.includeInWorldbook !== false).length;
         const lore = NTCState.extracted.lore || {};
-        const loreCount = Object.values(lore).reduce((sum, obj) => sum + Object.keys(obj || {}).length, 0);
+        const loreTotalCount = countLoreEntries(false);
+        const loreIncludedCount = countLoreEntries(true);
 
-        if (!chapters.length && !loreCount) {
-            container.innerHTML = `<p style="color:#888;font-size:13px;">${en ? 'No extracted data yet. Once extraction starts, chapter outlines and lore entries maintained by Patch-Agent will refresh here live.' : '暂无提取数据。开始提取后，Patch-Agent 实时维护的每章大纲与设定将在此处实时刷新。'}</p>`;
+        // 顶部快捷操作栏：支持手动新增设定、全选/取消剧情或设定记入世界书
+        let toolbarHtml = `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-bottom:10px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);border-radius:6px;">
+            <span style="font-size:12px;color:#bbb;">
+                ${en
+                    ? `Selected for Worldbook: <b>${includedChCount}/${chapters.length}</b> chapters · <b>${loreIncludedCount}/${loreTotalCount}</b> lore entries`
+                    : `已勾选记入世界书：剧情 <b>${includedChCount}/${chapters.length}</b> 章 · 设定 <b>${loreIncludedCount}/${loreTotalCount}</b> 条`}
+            </span>
+            <span style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="ntc-mini-btn" onclick="NTC.openLoreModal('', '')">${en ? '+ Add Lore Entry' : '+ 手动新增设定'}</button>
+                ${chapters.length ? `
+                    <button type="button" class="ntc-mini-btn" onclick="NTC.setAllChaptersIncluded(true)">${en ? 'Check All Plot' : '全选剧情'}</button>
+                    <button type="button" class="ntc-mini-btn" onclick="NTC.setAllChaptersIncluded(false)">${en ? 'Uncheck All Plot' : '取消全部剧情'}</button>
+                ` : ''}
+                ${loreTotalCount ? `
+                    <button type="button" class="ntc-mini-btn" onclick="NTC.setAllLoreIncluded(true)">${en ? 'Check All Lore' : '全选设定'}</button>
+                    <button type="button" class="ntc-mini-btn" onclick="NTC.setAllLoreIncluded(false)">${en ? 'Uncheck All Lore' : '取消全部设定'}</button>
+                ` : ''}
+            </span>
+        </div>`;
+
+        if (!chapters.length && !loreTotalCount) {
+            container.innerHTML = toolbarHtml + `<p style="color:#888;font-size:13px;">${en ? 'No extracted data yet. Once extraction starts, chapter outlines and lore entries maintained by Patch-Agent will refresh here live — or click "+ Add Lore Entry" to add manually.' : '暂无提取数据。开始提取后，Patch-Agent 实时维护的每章大纲与设定将在此处实时刷新，也可点击上方「+ 手动新增设定」直接添加。'}</p>`;
             return;
         }
 
-        let html = '';
+        let html = toolbarHtml;
 
         if (chapters.length) {
+            html += `<h4 style="color:var(--primary-color);margin:6px 0 8px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+                <span>${en ? `📘 Extracted Plot Chapters (${includedChCount}/${chapters.length} included)` : `📘 剧情分析章节（已勾选 ${includedChCount}/${chapters.length} 章记入世界书）`}</span>
+            </h4>`;
             html += chapters.map((ch, cIdx) => {
+                const isIncluded = ch.includeInWorldbook !== false;
                 const isLastCh = cIdx === chapters.length - 1;
                 const ovChars = renderChapterOverviewContent(ch, isLastCh).length;
                 const phHtml = (ch.phases || []).map((ph, pIdx) => {
@@ -2592,10 +3044,17 @@ display: "
                     </details>`;
                 }).join('');
 
-                return `<details class="ntc-chapter-details" ${cIdx === chapters.length - 1 ? 'open' : ''}>
+                return `<details class="ntc-chapter-details" style="${isIncluded ? '' : 'opacity:0.55;'}" ${cIdx === chapters.length - 1 ? 'open' : ''}>
                     <summary>
-                        <span>📘 <b>${escHtml(ch.id)}</b> ${en ? `"${escHtml(ch.title)}" — Overview ${ovChars} chars · ${(ch.phases || []).length} phases` : `《${escHtml(ch.title)}》 — 总览 ${ovChars} 字 · ${(ch.phases || []).length} 个动态阶段`}</span>
-                        <button type="button" class="ntc-mini-btn" onclick="event.stopPropagation();NTC.openChapterModal(${cIdx})">${en ? 'Edit' : '编辑'}</button>
+                        <span style="display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap;">
+                            <input type="checkbox" ${isIncluded ? 'checked' : ''} title="${en ? 'Include this chapter in worldbook' : '勾选是否将本章记入世界书'}" onclick="event.stopPropagation()" onchange="NTC.toggleChapterIncluded(${cIdx}, this.checked)">
+                            <span>📘 <b>${escHtml(ch.id)}</b> ${en ? `"${escHtml(ch.title)}" — Overview ${ovChars} chars · ${(ch.phases || []).length} phases` : `《${escHtml(ch.title)}》 — 总览 ${ovChars} 字 · ${(ch.phases || []).length} 个动态阶段`}</span>
+                            ${isIncluded ? '' : `<span class="ntc-badge" style="background:rgba(231,76,60,0.2);color:#ff9b90;">${en ? 'Excluded' : '不记入世界书'}</span>`}
+                        </span>
+                        <span style="display:inline-flex;gap:5px;flex-shrink:0;">
+                            <button type="button" class="ntc-mini-btn" onclick="event.stopPropagation();NTC.openChapterModal(${cIdx})">${en ? 'Edit' : '编辑'}</button>
+                            <button type="button" class="ntc-mini-btn danger" onclick="event.stopPropagation();NTC.deleteChapter(${cIdx})">${en ? 'Del' : '删'}</button>
+                        </span>
                     </summary>
                     <div class="ntc-chapter-body">
                         <div class="ntc-overview-box">
@@ -2608,18 +3067,39 @@ display: "
             }).join('');
         }
 
-        if (loreCount) {
-            html += `<h4 style="color:var(--primary-color);margin:16px 0 8px;">${en ? '📚 Extracted Worldbook Lore Entries' : '📚 设定世界书条目'}</h4>`;
+        if (loreTotalCount) {
+            html += `<h4 style="color:var(--primary-color);margin:16px 0 8px;">${en ? `📚 Extracted Worldbook Lore Entries (${loreIncludedCount}/${loreTotalCount} included)` : `📚 设定世界书条目（已勾选 ${loreIncludedCount}/${loreTotalCount} 条 · 支持直接删改）`}</h4>`;
             Object.entries(lore).forEach(([cat, entries]) => {
                 const names = Object.keys(entries || {});
                 if (!names.length) return;
-                html += `<details class="ntc-chapter-details">
-                    <summary>📂 ${escHtml(cat)} (${en ? `${names.length} entries` : `${names.length} 条`})</summary>
+                const catIncluded = names.filter(n => entries[n]?.includeInWorldbook !== false).length;
+                const encCat = encodeURIComponent(cat);
+                html += `<details class="ntc-chapter-details" open>
+                    <summary>
+                        <span>📂 ${escHtml(cat)} (${en ? `${catIncluded}/${names.length} selected` : `已选 ${catIncluded}/${names.length} 条`})</span>
+                        <span style="display:inline-flex;gap:5px;flex-shrink:0;">
+                            <button type="button" class="ntc-mini-btn" onclick="event.stopPropagation();NTC.openLoreModal(decodeURIComponent('${encCat}'), '')">${en ? '+ Add' : '+ 新增'}</button>
+                            <button type="button" class="ntc-mini-btn" onclick="event.stopPropagation();NTC.toggleCategoryLoreIncluded(decodeURIComponent('${encCat}'))">${catIncluded === names.length ? (en ? 'Uncheck Cat' : '全不选') : (en ? 'Check Cat' : '全选')}</button>
+                        </span>
+                    </summary>
                     <div class="ntc-chapter-body">
                         ${names.map(name => {
-                    const item = entries[name];
-                    return `<div class="ntc-lore-item">
-                                <div class="ntc-scene-head"><b>${escHtml(name)}</b> <span>🔑 ${escHtml((item.keywords || []).join(', '))}</span></div>
+                    const item = entries[name] || {};
+                    const isIncluded = item.includeInWorldbook !== false;
+                    const encName = encodeURIComponent(name);
+                    return `<div class="ntc-lore-item" style="${isIncluded ? '' : 'opacity:0.52;'}">
+                                <div class="ntc-scene-head" style="align-items:center;gap:8px;">
+                                    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;flex:1;min-width:0;">
+                                        <input type="checkbox" ${isIncluded ? 'checked' : ''} title="${en ? 'Include this entry in worldbook' : '勾选是否将本条记入世界书'}" onchange="NTC.toggleLoreIncluded(decodeURIComponent('${encCat}'), decodeURIComponent('${encName}'), this.checked)">
+                                        <b>${escHtml(name)}</b>
+                                        ${isIncluded ? '' : `<span class="ntc-badge" style="background:rgba(231,76,60,0.2);color:#ff9b90;">${en ? 'Excluded' : '不记入'}</span>`}
+                                        <span style="font-size:11.5px;color:#aaa;font-weight:normal;">🔑 ${escHtml((item.keywords || []).join(', '))}</span>
+                                    </label>
+                                    <span style="display:inline-flex;gap:4px;flex-shrink:0;">
+                                        <button type="button" class="ntc-mini-btn" onclick="NTC.openLoreModal(decodeURIComponent('${encCat}'), decodeURIComponent('${encName}'))">${en ? 'Edit' : '编辑'}</button>
+                                        <button type="button" class="ntc-mini-btn danger" onclick="NTC.deleteLoreEntry(decodeURIComponent('${encCat}'), decodeURIComponent('${encName}'))">${en ? 'Del' : '删'}</button>
+                                    </span>
+                                </div>
                                 <div class="ntc-scene-recap">${escHtml(item.content || '')}</div>
                             </div>`;
                 }).join('')}
@@ -2715,6 +3195,8 @@ display: "
         setChk('ntc-user-include-overview', fw.userIncludeOverview !== false);
         setVal('ntc-user-custom-hint', fw.userCustomHint || '');
         setChk('ntc-include-buttons', fw.includeManualButtons);
+        setChk('ntc-include-plot-wb', fw.includePlotInWorldbook !== false);
+        setChk('ntc-include-xb-framework', fw.includeXiaobaixFramework !== false);
 
         const tplKeys = ['creationGuideline', 'plotProgressionRule', 'outlinePerformanceRule', 'extraThinkingChecklist', 'freeRoamGuideline', 'freeRoamThinkingChecklist', 'userSetting'];
         const defaultTpls = getDefaultFrameworkTemplates();
@@ -2740,6 +3222,8 @@ display: "
         fw.userIncludeOverview = getChk('ntc-user-include-overview', true);
         fw.userCustomHint = getVal('ntc-user-custom-hint', '');
         fw.includeManualButtons = getChk('ntc-include-buttons', true);
+        fw.includePlotInWorldbook = getChk('ntc-include-plot-wb', fw.includePlotInWorldbook !== false);
+        fw.includeXiaobaixFramework = getChk('ntc-include-xb-framework', fw.includeXiaobaixFramework !== false);
 
         const active = greetings[fw.activeGreetingIdx];
         if (active) {
@@ -2766,6 +3250,90 @@ display: "
 
     function renderStep2Preview() {
         readStep2FormIntoState();
+        const box = document.getElementById('ntc-card-assembly-preview');
+        if (!box) return;
+        const en = ntcIsEn();
+        const fw = NTCState.framework;
+        const allChapters = NTCState.extracted.plot.chapters || [];
+        const includedChapters = getIncludedChapters();
+        const allManifest = buildChapterManifest(false);
+        const includedManifest = fw.includePlotInWorldbook !== false ? buildChapterManifest(true) : [];
+        const usePlotEngine = fw.includePlotInWorldbook !== false && includedManifest.length > 0;
+        const useXiaobaix = usePlotEngine ? true : (fw.includeXiaobaixFramework !== false);
+
+        // 同步「注入小白X变量框架」复选框的禁用状态（开启动态剧情引擎时必须依赖小白X）
+        const xbCb = document.getElementById('ntc-include-xb-framework');
+        if (xbCb) {
+            xbCb.disabled = usePlotEngine;
+            if (usePlotEngine) xbCb.checked = true;
+        }
+        const noticeBar = document.getElementById('ntc-lwb-notice-bar');
+        if (noticeBar) {
+            noticeBar.style.display = useXiaobaix ? 'flex' : 'none';
+        }
+
+        const totalPlotChars = allManifest.reduce((s, c) => s + c.overviewChars + c.phases.reduce((ps, p) => ps + p.chars, 0), 0);
+        const includedPlotChars = includedManifest.reduce((s, c) => s + c.overviewChars + c.phases.reduce((ps, p) => ps + p.chars, 0), 0);
+        const savedPlotChars = Math.max(0, totalPlotChars - includedPlotChars);
+
+        let loreTotal = 0, loreIncluded = 0, loreChars = 0;
+        Object.values(NTCState.extracted.lore || {}).forEach(entries => {
+            Object.values(entries || {}).forEach(item => {
+                loreTotal++;
+                if (item && item.includeInWorldbook !== false) {
+                    loreIncluded++;
+                    loreChars += String(item.content || '').length;
+                }
+            });
+        });
+
+        const previewCard = assembleCharacterCard();
+        const totalEntries = previewCard.worldbook.length;
+        const totalChars = previewCard.worldbook.reduce((s, e) => s + String(e.content || '').length, 0);
+        const ruleChars = Math.max(0, totalChars - includedPlotChars - loreChars);
+        const plotEntryCount = usePlotEngine
+            ? 2 + includedManifest.reduce((s, c) => s + 1 + c.phases.length, 0)
+            : 0;
+        const ruleEntryCount = Math.max(0, totalEntries - plotEntryCount - loreIncluded);
+
+        const modeLabel = usePlotEngine
+            ? (en ? '📖 Dynamic Chapter Progression (LittleWhiteBox 2.0)' : '📖 动态剧情推进模式（小白X 2.0 引擎）')
+            : (useXiaobaix
+                ? (en ? '🕊️ Free Roam Sandbox (No Plot Outline · LittleWhiteBox 2.0 Vars)' : '🕊️ 自由沙盒模式（不写入剧情大纲 · 保留小白X变量追踪）')
+                : (en ? '📄 Pure Static Lore Card (Zero Plugin Dependency)' : '📄 纯静态原著设定卡（无剧情大纲 · 零插件依赖）'));
+
+        const modeColor = usePlotEngine ? '#e67e22' : (useXiaobaix ? '#3498db' : '#2ecc71');
+
+        box.innerHTML = `
+            <div style="margin-top:10px;padding:12px 14px;border-radius:8px;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.1);font-size:12.5px;line-height:1.65;">
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+                    <span style="font-weight:700;color:${modeColor};">${modeLabel}</span>
+                    <button type="button" class="ntc-mini-btn" onclick="NTC.switchStep(1);setTimeout(()=>{document.getElementById('ntc-extraction-preview')?.scrollIntoView({behavior:'smooth',block:'start'});},80);">${en ? '✏️ Edit / Check Entries in Step 1' : '✏️ 返回第一步勾改条目'}</button>
+                </div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;">
+                    <div style="padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);">
+                        <div style="color:#aaa;font-size:11.5px;">${en ? 'Plot Outlines' : '剧情分析大纲'}</div>
+                        <div style="font-weight:600;color:#fff;">${usePlotEngine
+                            ? (en ? `${includedChapters.length}/${allChapters.length} ch · ~${approxTokens(includedPlotChars).toLocaleString()} tok` : `${includedChapters.length}/${allChapters.length} 章 · 约 ${approxTokens(includedPlotChars).toLocaleString()} tok`)
+                            : (en ? 'Excluded (Free Roam)' : '不记入（自由剧情）')}</div>
+                        ${savedPlotChars > 0 ? `<div style="color:#2ecc71;font-size:11px;">${en ? `Saved ~${approxTokens(savedPlotChars).toLocaleString()} tokens` : `已省约 ${approxTokens(savedPlotChars).toLocaleString()} tokens`}</div>` : ''}
+                    </div>
+                    <div style="padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);">
+                        <div style="color:#aaa;font-size:11.5px;">${en ? 'Lore Entries' : '设定世界书条目'}</div>
+                        <div style="font-weight:600;color:#fff;">${en ? `${loreIncluded}/${loreTotal} entries · ~${approxTokens(loreChars).toLocaleString()} tok` : `${loreIncluded}/${loreTotal} 条 · 约 ${approxTokens(loreChars).toLocaleString()} tok`}</div>
+                    </div>
+                    <div style="padding:8px 10px;border-radius:6px;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.07);">
+                        <div style="color:#aaa;font-size:11.5px;">${en ? 'Rules & Framework' : '运行规则与框架'}</div>
+                        <div style="font-weight:600;color:#fff;">${en ? `${ruleEntryCount} entries · ${previewCard.xiaobaix_tasks.length} tasks` : `${ruleEntryCount} 条 · ${previewCard.xiaobaix_tasks.length} 个任务 · ${previewCard.regex_scripts.length} 条正则`}</div>
+                        <div style="color:#aaa;font-size:11px;">${en ? `~${approxTokens(ruleChars).toLocaleString()} tok` : `约 ${approxTokens(ruleChars).toLocaleString()} tok`}</div>
+                    </div>
+                </div>
+                <div style="margin-top:8px;padding-top:8px;border-top:1px dashed rgba(255,255,255,0.1);color:#ccc;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;">
+                    <span>${en ? `Total Worldbook: <b>${totalEntries}</b> entries · <b>${totalChars.toLocaleString()}</b> chars (~<b>${approxTokens(totalChars).toLocaleString()}</b> tokens)` : `本次打包合计：<b>${totalEntries}</b> 条世界书 · <b>${totalChars.toLocaleString()}</b> 字（约 <b>${approxTokens(totalChars).toLocaleString()}</b> tokens）`}</span>
+                    <span style="color:#aaa;">${en ? `Greetings: ${1 + previewCard.alternate_greetings.length}` : `开场白：${1 + previewCard.alternate_greetings.length} 个`}</span>
+                </div>
+            </div>
+        `;
     }
 
     // ==================== 12. 文件导入、切分、保存、导出与公共接口 ====================
@@ -3102,85 +3670,85 @@ ${includeOv ? `\n【二、全书各章总览（仅供编剧全局把握舞台与
         }
     }
 
-    // AI 基于「当前开场白勾选的参考章节 + 起始章节 + 已定制的 User设定」生成开场白
+    // AI 基于「当前开场白勾选的参考章节（若有）+ 设定世界书 + 已定制的 User设定」生成开场白
     async function aiGenerateFirstMes() {
         const chapters = NTCState.extracted.plot.chapters || [];
-        if (!chapters.length) {
-            alert('请先完成步骤 1 的章节提取。');
+        const loreCount = countLoreEntries(false);
+        if (!chapters.length && !loreCount) {
+            alert(ntcIsEn() ? 'Please extract lore or chapters in Step 1 first.' : '请先完成步骤 1 的原著设定或章节提取。');
             return;
         }
         readStep2FormIntoState();
         const greetings = ensureGreetingsState();
         const active = greetings[NTCState.framework.activeGreetingIdx];
-        const refIds = (active.refChapterIds && active.refChapterIds.length)
-            ? active.refChapterIds
-            : [active.startChapterId || chapters[0].id];
 
-        const refChapters = refIds.map(id => chapters.find(c => c.id === id)).filter(Boolean);
-        if (!refChapters.length) {
-            alert('请至少勾选一个参考章节！');
-            return;
+        let startChapterInfo = '自由开局（纯设定沙盒）';
+        let refPlotText = '';
+        let charRefs = '';
+
+        if (chapters.length) {
+            const refIds = (active.refChapterIds && active.refChapterIds.length)
+                ? active.refChapterIds
+                : [active.startChapterId || chapters[0].id];
+
+            const refChapters = refIds.map(id => chapters.find(c => c.id === id)).filter(Boolean);
+            if (!refChapters.length) {
+                alert(ntcIsEn() ? 'Please select at least one reference chapter.' : '请至少勾选一个参考章节！');
+                return;
+            }
+            const startCh = chapters.find(c => c.id === active.startChapterId) || refChapters[0];
+            startChapterInfo = `${startCh.id} 《${startCh.title}》`;
+
+            const lastChapterId = chapters[chapters.length - 1]?.id;
+            refPlotText = refChapters.map(ch => {
+                const isLastCh = ch.id === lastChapterId;
+                const ov = renderChapterOverviewContent(ch, isLastCh);
+                const phs = (ch.phases || []).map((p, idx) => renderChapterPhaseContent(ch, p, idx, isLastCh)).join('\n\n');
+                return `${ov}\n\n${phs}`;
+            }).join('\n\n====================\n\n');
+
+            const charLore = NTCState.extracted.lore['角色详情'] || {};
+            const appearedNames = new Set();
+            refChapters.forEach(ch => (ch.phases || []).forEach(p => (p.scenes || []).forEach(s => (s.characters || []).forEach(n => appearedNames.add(n)))));
+            charRefs = Object.entries(charLore)
+                .filter(([name]) => appearedNames.size === 0 || [...appearedNames].some(a => name.includes(a) || a.includes(name)))
+                .map(([name, item]) => `### ${name}\n${String(item.content || '')}`)
+                .join('\n\n');
+        } else {
+            // 纯设定模式：直接以提取出的设定世界书作为开场白参考
+            refPlotText = buildFullLoreSummaryForUserDesign();
+            const charLore = NTCState.extracted.lore['角色详情'] || {};
+            charRefs = Object.entries(charLore)
+                .map(([name, item]) => `### ${name}\n${String(item.content || '')}`)
+                .join('\n\n');
         }
-        const startCh = chapters.find(c => c.id === active.startChapterId) || refChapters[0];
-
-        // 组装勾选章节的完整总览 + 阶段场景细纲（控制字数防爆）
-        const lastChapterId = chapters[chapters.length - 1]?.id;
-        const refPlotText = refChapters.map(ch => {
-            const isLastCh = ch.id === lastChapterId;
-            const ov = renderChapterOverviewContent(ch, isLastCh);
-            const phs = (ch.phases || []).map((p, idx) => renderChapterPhaseContent(ch, p, idx, isLastCh)).join('\n\n');
-            return `${ov}\n\n${phs}`;
-        }).join('\n\n====================\n\n');
-
-        // 提取勾选章节中出场的主要角色详情（让开场白人设与外貌服装高度还原）
-        const charLore = NTCState.extracted.lore['角色详情'] || {};
-        const appearedNames = new Set();
-        refChapters.forEach(ch => (ch.phases || []).forEach(p => (p.scenes || []).forEach(s => (s.characters || []).forEach(n => appearedNames.add(n)))));
-        const charRefs = Object.entries(charLore)
-            .filter(([name]) => appearedNames.size === 0 || [...appearedNames].some(a => name.includes(a) || a.includes(name)))
-            .map(([name, item]) => `### ${name}\n${String(item.content || '')}`)
-            .join('\n\n');
 
         const btn = document.getElementById('ntc-ai-firstmes-btn');
-        if (btn) { btn.disabled = true; btn.textContent = '⏳ 正在结合所选章节与 User 设定生成开场白...'; }
+        if (btn) { btn.disabled = true; btn.textContent = ntcIsEn() ? '⏳ Generating greeting...' : '⏳ 正在结合已选设定与 User 设定生成开场白...'; }
         try {
             const prompt = (typeof PromptManager !== 'undefined')
                 ? PromptManager.render('ntc_first_mes', {
                     bookTitle: getBookBaseName(),
                     greetingLabel: active.label || '',
-                    startChapterInfo: `${startCh.id} 《${startCh.title}》`,
+                    startChapterInfo,
                     customHintBlock: active.customHint ? `【本开场额外指引】：${active.customHint}\n` : '',
                     userSetting: NTCState.framework.templates.userSetting.content || '',
-                    charRefs: charRefs || '（参考章节内描述）',
+                    charRefs: charRefs || '（参考世界书设定）',
                     refPlotText
                 })
-                : `你是顶尖的互动视觉小说与 SillyTavern 角色卡编剧。请根据【已定制的 <user> 身份设定】与【用户勾选的参考章节】，为本作撰写一段极具沉浸感、节奏流畅、**绝不卡死在原地**的开场白（700～1300字，中文）。
-
-========================================
-【开场白核心铁律（必须严格遵守）】
-========================================
-1. **严格锚定起始章节的真实时空与行动现场**：
-   - 本开场白对应的**开局起始章节**为：【${startCh.id} 《${startCh.title}》】。
-   - 如果参考章节里包含了纯背景介绍/静态回忆（如序章心理独白），只需用 1～2 段简短氛围带过，**必须立刻落脚到起始章节中第一个有具体地点、在场人物与实质事件推动的行动场景**！
-   - **严禁自作聪明编造大纲里根本不存在且与后续时空脱节的原创桥段**（例如原著在下午五点放学路上，绝不可私自改成下午三点在家等陌生人按门铃！）。
-2. **明确交代 <user> 的具体身份、物理位置与人际自然连接**：
-   - 严格依照下方【<user> 身份设定】，在开场白里自然点明 \`<user>\` 当下身在何处、与在场角色是什么关系，确保角色对 \`<user>\` 的反应合情合理，绝不把 \`<user>\` 写成来历不明的哑巴陌生人。
-3. **动态流动的收尾节点（防拖沓防卡死）**：
-   - 结尾必须停在一个**正在向前流动的真实事件/对话节点**上——既给 \`<user>\` 留出清晰的回应与介入空间，也保证即使玩家只回复“继续”，在场原著角色也能顺着事件流直接往下推，绝不陷入“互相干瞪眼等对方先开口”的死胡同！
-4. **严禁代替 <user> 发言、做决定或抢夺主动权**。
-5. 直接输出开场白正文，不要输出任何标题包装或多余解释。
+                : `你是顶尖的互动视觉小说与 SillyTavern 角色卡编剧。请根据【已定制的 <user> 身份设定】与【原著设定/参考章节】，为本作撰写一段极具沉浸感、节奏流畅、**绝不卡死在原地**的开场白（700～1300字）。
 
 【作品名称】：${getBookBaseName()}
 【开场白标签】：${active.label}
-【指定开局起始章节】：${startCh.id} 《${startCh.title}》
+【开局切入点】：${startChapterInfo}
 ${active.customHint ? `【本开场额外指引】：${active.customHint}\n` : ''}
 【已定制的 <user> 身份设定】：
 ${NTCState.framework.templates.userSetting.content}
 
 【登场角色人设参考】：
-${charRefs || '（参考章节内描述）'}
+${charRefs || '（参考设定内容）'}
 
-【用户勾选的参考章节内容】：
+【参考内容】：
 ${refPlotText}`;
 
             const res = await callSimpleAPI(prompt);
@@ -3195,17 +3763,18 @@ ${refPlotText}`;
             renderGreetingsUI();
             renderStep2Preview();
         } catch (err) {
-            alert('生成开场白失败：' + err.message);
+            alert((ntcIsEn() ? 'Failed to generate greeting: ' : '生成开场白失败：') + err.message);
         } finally {
-            if (btn) { btn.disabled = false; btn.textContent = '✨ 基于已选章节 + User设定 生成开场白'; }
+            if (btn) { btn.disabled = false; btn.textContent = ntcIsEn() ? '✨ Generate Current Greeting' : '✨ 生成当前开场白'; }
         }
     }
 
     async function saveCardToLibrary() {
         if (typeof checkDbReady === 'function' && !(await checkDbReady())) return;
         readStep2FormIntoState();
-        if (!NTCState.extracted.plot.chapters.length) {
-            if (!confirm('当前还没有提取任何剧情章节，确定要保存空框架角色卡到库吗？')) return;
+        const hasAny = getIncludedChapters().length > 0 || countLoreEntries(true) > 0;
+        if (!hasAny) {
+            if (!confirm(ntcIsEn() ? 'No plot chapters or lore entries are currently selected. Save an empty framework card anyway?' : '当前尚未勾选任何剧情章节或设定条目，确定要保存空框架角色卡到库吗？')) return;
         }
         const card = assembleCharacterCard();
         try {
@@ -3225,22 +3794,33 @@ ${refPlotText}`;
 
     function exportCardV3Json() {
         readStep2FormIntoState();
-        if (!NTCState.extracted.plot.chapters.length) {
-            if (!confirm('当前还没有提取任何剧情章节，确定要导出空框架角色卡 JSON 吗？')) return;
+        const hasAny = getIncludedChapters().length > 0 || countLoreEntries(true) > 0;
+        if (!hasAny) {
+            if (!confirm(ntcIsEn() ? 'No plot chapters or lore entries are currently selected. Export an empty framework card JSON anyway?' : '当前尚未勾选任何剧情章节或设定条目，确定要导出空框架角色卡 JSON 吗？')) return;
         }
         const card = assembleCharacterCard();
         const v3Obj = typeof buildV3Card === 'function' ? buildV3Card(card) : card;
         const safeName = card.name.replace(/[/\\?%*:|"<>]/g, '_');
+        const fw = NTCState.framework;
+        const usePlot = fw.includePlotInWorldbook !== false && getIncludedChapters().length > 0;
+        const useXb = usePlot ? true : (fw.includeXiaobaixFramework !== false);
+        const suffix = usePlot ? '小白X剧情卡' : (useXb ? '自由沙盒卡' : '纯设定角色卡');
         const blob = new Blob([JSON.stringify(v3Obj, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `${safeName}-小白X剧情卡.json`;
+        a.download = `${safeName}-${suffix}.json`;
         document.body.appendChild(a);
         a.click();
         document.body.removeChild(a);
         URL.revokeObjectURL(url);
-        alert(`📦 已导出 SillyTavern V3 角色卡：${safeName}-小白X剧情卡.json\n\n导入酒馆后请确认：\n1. 小白X → 变量管理选择【2.0 (state)】\n2. 小白X → 循环任务已启用\n3. 新建聊天即可自动初始化并动态切换章节世界书！`);
+        if (usePlot) {
+            alert(`📦 已导出 SillyTavern V3 角色卡：${safeName}-${suffix}.json\n\n导入酒馆后请确认：\n1. 小白X → 变量管理选择【2.0 (state)】\n2. 小白X → 循环任务已启用\n3. 新建聊天即可自动初始化并动态切换章节世界书！`);
+        } else if (useXb) {
+            alert(`📦 已导出自由沙盒 V3 角色卡：${safeName}-${suffix}.json\n\n已跳过剧情大纲限制，共包含 ${card.worldbook.length} 条世界书与小白X 2.0 轻量状态变量。`);
+        } else {
+            alert(`📦 已导出纯静态 V3 角色卡：${safeName}-${suffix}.json\n\n包含 ${card.worldbook.length} 条设定世界书，无需安装任何插件即可直接在酒馆畅玩！`);
+        }
     }
 
     // 历史快照回退弹窗
@@ -3323,9 +3903,226 @@ ${refPlotText}`;
         document.getElementById('ntc-category-modal').style.display = 'none';
     }
 
-    // ==================== 12.5 章节编辑弹窗 ====================
+    // ==================== 12.5 章节编辑弹窗（含后台版本冲突检测与合并） ====================
     let editingChapterIdx = -1;
     let editingChapterDraft = null;
+    let _editingChapterBaseline = null;
+
+    function getChapterFingerprint(ch) {
+        if (!ch) return '';
+        return JSON.stringify({
+            id: ch.id || '',
+            title: ch.title || '',
+            summary: ch.overview?.summary || '',
+            transitionCondition: ch.overview?.transitionCondition || '',
+            phases: (ch.phases || []).map(ph => ({
+                name: ph.name || '',
+                summary: ph.summary || '',
+                scenes: (ph.scenes || []).map(sc => ({
+                    sceneName: sc.sceneName || '',
+                    location: sc.location || '',
+                    characters: Array.isArray(sc.characters) ? sc.characters : [],
+                    recap: sc.recap || ''
+                }))
+            }))
+        });
+    }
+
+    function findLiveEditingChapter() {
+        const chapters = NTCState.extracted.plot.chapters || [];
+        if (_editingChapterBaseline?.origId) {
+            const byId = chapters.findIndex(c => c && c.id === _editingChapterBaseline.origId);
+            if (byId >= 0) return { idx: byId, ch: chapters[byId] };
+        }
+        if (editingChapterIdx >= 0 && chapters[editingChapterIdx]) {
+            return { idx: editingChapterIdx, ch: chapters[editingChapterIdx] };
+        }
+        return { idx: -1, ch: null };
+    }
+
+    function getChapterConflictInfo() {
+        if (!_editingChapterBaseline) return null;
+        const { ch: live } = findLiveEditingChapter();
+        const bgChunksDelta = Math.max(1, (Number(NTCState._bgRevision) || 0) - (_editingChapterBaseline.bgRev || 0));
+        if (!live) {
+            return {
+                kind: 'deleted',
+                versionDelta: bgChunksDelta,
+                bgChunksDelta,
+                chunkTitle: NTCState._lastBgChunkTitle || '',
+                latestChapter: null
+            };
+        }
+        const liveFp = getChapterFingerprint(live);
+        if (liveFp === _editingChapterBaseline.fingerprint) return null;
+        return {
+            kind: 'updated',
+            versionDelta: Math.max(1, (Number(live._rev) || 0) - (_editingChapterBaseline.rev || 0)),
+            bgChunksDelta,
+            chunkTitle: live._updatedByChunk || NTCState._lastBgChunkTitle || '',
+            latestChapter: deepClone(live)
+        };
+    }
+
+    function formatChapterPreviewText(ch) {
+        if (!ch) return '';
+        const en = ntcIsEn();
+        const lines = [];
+        lines.push(`${ch.id || ''} ${ch.title || ''}`.trim());
+        if (ch.overview?.summary) {
+            lines.push(`${en ? 'Summary' : '本章梗概'}: ${ch.overview.summary}`);
+        }
+        if (ch.overview?.transitionCondition) {
+            lines.push(`${en ? 'Transition' : '切章条件'}: ${ch.overview.transitionCondition}`);
+        }
+        (ch.phases || []).forEach((ph, pIdx) => {
+            lines.push(`\n[${en ? 'Phase' : '阶段'} ${pIdx + 1}] ${ph.name || ''}${ph.summary ? ' - ' + ph.summary : ''}`);
+            (ph.scenes || []).forEach(sc => {
+                lines.push(`  • ${sc.sceneName || ''} (${sc.location || '-'})${sc.recap ? ': ' + sc.recap : ''}`);
+            });
+        });
+        return lines.join('\n').trim();
+    }
+
+    function updateChapterModalActionButtons() {
+        const en = ntcIsEn();
+        const saveBtn = document.getElementById('ntc-ch-save-btn');
+        const saveContBtn = document.getElementById('ntc-ch-save-continue-btn');
+        const hasPending = NTCState.chunks.some(c => c.status !== 'done');
+        if (saveBtn) {
+            saveBtn.textContent = NTCState.isProcessing
+                ? (en ? '🚀 Save & Restart Current' : '🚀 保存并重跑当前生成')
+                : (en ? 'Save Changes' : '保存修改');
+        }
+        if (saveContBtn) {
+            saveContBtn.style.display = (!NTCState.isProcessing && hasPending) ? 'inline-block' : 'none';
+            saveContBtn.textContent = en ? '🚀 Save & Continue' : '🚀 保存并继续生成';
+        }
+    }
+
+    function renderChapterConflictPanel(highlight = false) {
+        const panel = document.getElementById('ntc-ch-conflict-panel');
+        if (!panel) return null;
+        const info = getChapterConflictInfo();
+        if (!info) {
+            panel.style.display = 'none';
+            panel.innerHTML = '';
+            return null;
+        }
+        const en = ntcIsEn();
+        const chunkSuffix = info.chunkTitle
+            ? (en ? `, latest: "${info.chunkTitle}"` : `，最新至「${info.chunkTitle}」`)
+            : '';
+        const headline = info.kind === 'deleted'
+            ? (en
+                ? `⚠️ This chapter was removed in the background while you were editing (${info.bgChunksDelta} chunk(s) progressed${chunkSuffix}).`
+                : `⚠️ 后台版本冲突：在您编辑期间该章节已被移除（后台推进 ${info.bgChunksDelta} 块${chunkSuffix}）。`)
+            : (en
+                ? `⚠️ Background Updated (${info.versionDelta} newer version(s), ${info.bgChunksDelta} chunk(s) progressed${chunkSuffix})`
+                : `⚠️ 后台已更新该章节 ${info.versionDelta} 个版本（期间后台推进 ${info.bgChunksDelta} 块${chunkSuffix}）`);
+        const subHint = info.kind === 'deleted'
+            ? (en
+                ? 'You can keep your edited draft and save it back, or cancel.'
+                : '您仍可点击下方按钮以当前编辑内容重新保存并重跑当前生成。')
+            : (en
+                ? 'Below is the latest background version for reference. Load it to edit, merge newly added phases/scenes into your draft, or save your current edit as authoritative to restart generation:'
+                : '为防止覆盖后台新提取的剧情，下方展示后台最新版本供参考对照。您可以载入新版本继续改、把后台新增的阶段/场景合并进当前草稿，或直接以您当前修改为准保存并重跑：');
+
+        const previewBlock = info.latestChapter
+            ? `<textarea readonly rows="6" style="width:100%;box-sizing:border-box;margin:8px 0;padding:8px 10px;background:rgba(0,0,0,0.4);border:1px solid rgba(255,193,7,0.35);border-radius:6px;color:#ffe9a8;font-size:12px;line-height:1.5;resize:vertical;">${escHtml(formatChapterPreviewText(info.latestChapter))}</textarea>`
+            : '';
+
+        const actionsHtml = info.latestChapter
+            ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                <button type="button" class="ntc-mini-btn" style="background:rgba(255,193,7,0.22);border-color:rgba(255,193,7,0.55);color:#ffe082;" onclick="NTC.loadLatestChapterIntoEditor()">${en ? '📥 Load Latest & Edit' : '📥 载入最新版本继续改'}</button>
+                <button type="button" class="ntc-mini-btn" style="background:rgba(52,152,219,0.22);border-color:rgba(52,152,219,0.55);color:#90caf9;" onclick="NTC.mergeLatestChapterIntoEditor()">${en ? '🔀 Merge New Phases/Scenes' : '🔀 合并后台新增阶段/场景到草稿'}</button>
+                <button type="button" class="ntc-mini-btn" style="background:rgba(46,204,113,0.22);border-color:rgba(46,204,113,0.55);color:#a5f3c4;" onclick="NTC.saveChapterFromModal(true)">${en ? '🚀 Use My Edit & Save/Restart' : '🚀 以我当前编辑为准，保存并重跑'}</button>
+            </div>`
+            : `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                <button type="button" class="ntc-mini-btn" style="background:rgba(46,204,113,0.22);border-color:rgba(46,204,113,0.55);color:#a5f3c4;" onclick="NTC.saveChapterFromModal(true)">${en ? '🚀 Save My Edit & Restart' : '🚀 保存当前编辑并重跑'}</button>
+            </div>`;
+
+        panel.innerHTML = `
+            <div style="font-weight:700;color:#ffd54f;font-size:13px;margin-bottom:4px;">${escHtml(headline)}</div>
+            <div style="font-size:12px;color:#e6d6a8;line-height:1.45;">${escHtml(subHint)}</div>
+            ${previewBlock}
+            ${actionsHtml}
+        `;
+        panel.style.display = 'block';
+        if (highlight) {
+            panel.style.boxShadow = '0 0 0 2px rgba(255,193,7,0.85)';
+            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            setTimeout(() => { if (panel) panel.style.boxShadow = ''; }, 1400);
+        }
+        return info;
+    }
+
+    function loadLatestChapterIntoEditor() {
+        const { idx, ch } = findLiveEditingChapter();
+        if (!ch) return;
+        editingChapterIdx = idx;
+        editingChapterDraft = deepClone(ch);
+        if (!editingChapterDraft.overview) editingChapterDraft.overview = { meta: {}, phaseOrder: [], summary: '', transitionCondition: '' };
+        if (!Array.isArray(editingChapterDraft.phases)) editingChapterDraft.phases = [];
+        _editingChapterBaseline = {
+            origId: ch.id,
+            fingerprint: getChapterFingerprint(ch),
+            rev: Number(ch._rev) || 0,
+            bgRev: Number(NTCState._bgRevision) || 0
+        };
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v ?? ''; };
+        setVal('ntc-ch-id', editingChapterDraft.id || '');
+        setVal('ntc-ch-title', editingChapterDraft.title || '');
+        setVal('ntc-ch-summary', editingChapterDraft.overview.summary || '');
+        setVal('ntc-ch-transition', editingChapterDraft.overview.transitionCondition || '');
+        renderChapterModalPhases();
+        renderChapterConflictPanel();
+    }
+
+    function mergeLatestChapterIntoEditor() {
+        const { ch: live } = findLiveEditingChapter();
+        if (!live || !editingChapterDraft) return;
+        syncChapterModalDraftFromDom();
+        // 保留作者已编辑的梗概，若后台新增了不同梗概则追加
+        const summaryEl = document.getElementById('ntc-ch-summary');
+        const curSummary = (summaryEl?.value || '').trim();
+        const liveSummary = (live.overview?.summary || '').trim();
+        if (summaryEl && liveSummary && !curSummary.includes(liveSummary)) {
+            summaryEl.value = curSummary ? `${curSummary}\n\n[后台补充]\n${liveSummary}` : liveSummary;
+        }
+        // 将后台新增的阶段与场景合并进当前草稿（不覆写作者已修改的同名场景）
+        (live.phases || []).forEach(lp => {
+            const ep = editingChapterDraft.phases.find(p => p.name === lp.name);
+            if (!ep) {
+                editingChapterDraft.phases.push(deepClone(lp));
+            } else {
+                if (!Array.isArray(ep.scenes)) ep.scenes = [];
+                (lp.scenes || []).forEach(ls => {
+                    if (!ep.scenes.some(s => s.sceneName === ls.sceneName)) {
+                        ep.scenes.push(deepClone(ls));
+                    }
+                });
+            }
+        });
+        _editingChapterBaseline = {
+            origId: live.id,
+            fingerprint: getChapterFingerprint(live),
+            rev: Number(live._rev) || 0,
+            bgRev: Number(NTCState._bgRevision) || 0
+        };
+        renderChapterModalPhases();
+        renderChapterConflictPanel();
+    }
+
+    function closeChapterModal() {
+        const modal = document.getElementById('ntc-chapter-modal');
+        if (modal) modal.style.display = 'none';
+        editingChapterIdx = -1;
+        editingChapterDraft = null;
+        _editingChapterBaseline = null;
+        const panel = document.getElementById('ntc-ch-conflict-panel');
+        if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
+    }
 
     function openChapterModal(idx) {
         const ch = NTCState.extracted.plot.chapters[idx];
@@ -3334,9 +4131,15 @@ ${refPlotText}`;
         editingChapterDraft = deepClone(ch);
         if (!editingChapterDraft.overview) editingChapterDraft.overview = { meta: {}, phaseOrder: [], summary: '', transitionCondition: '' };
         if (!Array.isArray(editingChapterDraft.phases)) editingChapterDraft.phases = [];
+        _editingChapterBaseline = {
+            origId: ch.id,
+            fingerprint: getChapterFingerprint(ch),
+            rev: Number(ch._rev) || 0,
+            bgRev: Number(NTCState._bgRevision) || 0
+        };
 
         const titleEl = document.getElementById('ntc-ch-modal-title');
-        if (titleEl) titleEl.textContent = `编辑章节：${ch.id} 《${ch.title || '未命名'}》`;
+        if (titleEl) titleEl.textContent = ntcIsEn() ? `Edit Chapter: ${ch.id} "${ch.title || 'Untitled'}"` : `编辑章节：${ch.id} 《${ch.title || '未命名'}》`;
         const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v ?? ''; };
         setVal('ntc-ch-id', editingChapterDraft.id || '');
         setVal('ntc-ch-title', editingChapterDraft.title || '');
@@ -3344,6 +4147,8 @@ ${refPlotText}`;
         setVal('ntc-ch-transition', editingChapterDraft.overview.transitionCondition || '');
 
         renderChapterModalPhases();
+        renderChapterConflictPanel();
+        updateChapterModalActionButtons();
         const modal = document.getElementById('ntc-chapter-modal');
         if (modal) modal.style.display = 'flex';
     }
@@ -3452,10 +4257,20 @@ ${refPlotText}`;
         renderChapterModalPhases();
     }
 
-    async function saveChapterFromModal() {
-        if (editingChapterIdx < 0 || !editingChapterDraft) return;
-        const origCh = NTCState.extracted.plot.chapters[editingChapterIdx];
-        if (!origCh) return;
+    async function saveChapterFromModal(forceOverwrite = false, startIfPaused = false) {
+        if (!editingChapterDraft) return;
+        const en = ntcIsEn();
+        const found = findLiveEditingChapter();
+        let targetIdx = found.idx;
+        let origCh = found.ch;
+
+        if (!forceOverwrite) {
+            const conflict = getChapterConflictInfo();
+            if (conflict) {
+                renderChapterConflictPanel(true);
+                return false;
+            }
+        }
 
         syncChapterModalDraftFromDom();
 
@@ -3464,9 +4279,14 @@ ${refPlotText}`;
         const newSummary = (document.getElementById('ntc-ch-summary')?.value || '').trim();
         const newTransition = (document.getElementById('ntc-ch-transition')?.value || '').trim();
 
-        if (!newId) { alert('章节编号不能为空！'); return; }
-        const duplicate = NTCState.extracted.plot.chapters.some((c, i) => i !== editingChapterIdx && c.id === newId);
-        if (duplicate) { alert(`章节编号「${newId}」已存在，请更换。`); return; }
+        if (!newId) { alert(en ? 'Chapter ID cannot be empty!' : '章节编号不能为空！'); return false; }
+        const duplicate = NTCState.extracted.plot.chapters.some((c, i) => i !== targetIdx && c.id === newId);
+        if (duplicate) { alert(en ? `Chapter ID "${newId}" already exists.` : `章节编号「${newId}」已存在，请更换。`); return false; }
+
+        if (!origCh) {
+            origCh = normalizeChapterObj({ id: newId, title: newTitle }, NTCState.extracted.plot.chapters.length + 1);
+            NTCState.extracted.plot.chapters.push(origCh);
+        }
 
         const oldId = origCh.id;
         const m = newId.match(/^A(\d+)_C(\d+)$/i);
@@ -3492,6 +4312,7 @@ ${refPlotText}`;
         origCh.overview.transitionCondition = newTransition || '本章节全部阶段演绎完毕后进入下一章';
         origCh.overview.phaseOrder = updatedPhases.map(p => p.name);
         origCh.phases = updatedPhases;
+        stampEntryVersion(origCh, en ? 'Manual edit' : '手动修改');
 
         if (oldId && oldId !== newId && Array.isArray(NTCState.framework.greetings)) {
             NTCState.framework.greetings.forEach(g => {
@@ -3502,28 +4323,480 @@ ${refPlotText}`;
             });
         }
 
+        closeChapterModal();
         await saveProgressToDB();
         renderExtractionPreview();
         renderGreetingsUI();
         if (NTCState.activeStep === 2) renderStep2Preview();
-        document.getElementById('ntc-chapter-modal').style.display = 'none';
-        editingChapterIdx = -1;
-        editingChapterDraft = null;
+        triggerRestartActiveGeneration(`${newId} ${origCh.title || ''}`.trim(), startIfPaused);
+        return true;
     }
 
     async function deleteChapterFromModal() {
-        if (editingChapterIdx < 0) return;
-        const ch = NTCState.extracted.plot.chapters[editingChapterIdx];
-        if (!ch) return;
-        if (!confirm(`确定删除章节 ${ch.id} 《${ch.title || ''}》吗？`)) return;
-        NTCState.extracted.plot.chapters.splice(editingChapterIdx, 1);
+        const { idx, ch } = findLiveEditingChapter();
+        if (idx < 0 || !ch) return;
+        const en = ntcIsEn();
+        if (!confirm(en ? `Delete chapter ${ch.id} "${ch.title || ''}"?` : `确定删除章节 ${ch.id} 《${ch.title || ''}》吗？`)) return;
+        const label = `${ch.id} ${ch.title || ''}`.trim();
+        NTCState.extracted.plot.chapters.splice(idx, 1);
+        closeChapterModal();
         await saveProgressToDB();
         renderExtractionPreview();
         renderGreetingsUI();
         if (NTCState.activeStep === 2) renderStep2Preview();
-        document.getElementById('ntc-chapter-modal').style.display = 'none';
-        editingChapterIdx = -1;
-        editingChapterDraft = null;
+        triggerRestartActiveGeneration(en ? `Deleted ${label}` : `删除章节 ${label}`, false);
+    }
+
+    // ==================== 12.6 设定世界书条目增删改弹窗（含后台多版本冲突检测与合并） ====================
+    let _editingLoreOrigCat = '';
+    let _editingLoreOrigName = '';
+    let _editingLoreBaseline = null;
+
+    function normalizeKeywordsKey(kws) {
+        return Array.from(new Set((Array.isArray(kws) ? kws : []).map(s => String(s).trim()).filter(Boolean)))
+            .sort()
+            .join('\u0000');
+    }
+
+    function getLoreConflictInfo(checkCat = '', checkName = '') {
+        if (!_editingLoreBaseline) return null;
+        const bgChunksDelta = Math.max(1, (Number(NTCState._bgRevision) || 0) - (_editingLoreBaseline.bgRev || 0));
+
+        if (_editingLoreBaseline.isNew) {
+            const c = checkCat || (document.getElementById('ntc-lore-category')?.value || '').trim();
+            const n = checkName || (document.getElementById('ntc-lore-name')?.value || '').trim();
+            const live = (c && n) ? NTCState.extracted.lore?.[c]?.[n] : null;
+            if (live && (Number(NTCState._bgRevision) || 0) > (_editingLoreBaseline.bgRev || 0)) {
+                return {
+                    kind: 'created_in_bg',
+                    versionDelta: Math.max(1, Number(live._rev) || 1),
+                    bgChunksDelta,
+                    chunkTitle: live._updatedByChunk || NTCState._lastBgChunkTitle || '',
+                    latestKeywords: Array.isArray(live.keywords) ? live.keywords : [],
+                    latestContent: String(live.content || ''),
+                    latestRev: Number(live._rev) || 1,
+                    cat: c,
+                    name: n
+                };
+            }
+            return null;
+        }
+
+        const cat = _editingLoreBaseline.cat;
+        const name = _editingLoreBaseline.name;
+        const live = NTCState.extracted.lore?.[cat]?.[name];
+        if (!live) {
+            return {
+                kind: 'deleted',
+                versionDelta: bgChunksDelta,
+                bgChunksDelta,
+                chunkTitle: NTCState._lastBgChunkTitle || '',
+                latestKeywords: [],
+                latestContent: '',
+                latestRev: 0,
+                cat,
+                name
+            };
+        }
+
+        const sameKw = normalizeKeywordsKey(live.keywords) === normalizeKeywordsKey(_editingLoreBaseline.keywords);
+        const sameContent = String(live.content || '') === String(_editingLoreBaseline.content || '');
+        if (sameKw && sameContent) return null;
+
+        return {
+            kind: 'updated',
+            versionDelta: Math.max(1, (Number(live._rev) || 0) - (_editingLoreBaseline.rev || 0)),
+            bgChunksDelta,
+            chunkTitle: live._updatedByChunk || NTCState._lastBgChunkTitle || '',
+            latestKeywords: Array.isArray(live.keywords) ? live.keywords : [],
+            latestContent: String(live.content || ''),
+            latestRev: Number(live._rev) || 0,
+            cat,
+            name
+        };
+    }
+
+    function updateLoreModalActionButtons() {
+        const en = ntcIsEn();
+        const saveBtn = document.getElementById('ntc-lore-save-btn');
+        const saveContBtn = document.getElementById('ntc-lore-save-continue-btn');
+        const hasPending = NTCState.chunks.some(c => c.status !== 'done');
+        if (saveBtn) {
+            saveBtn.textContent = NTCState.isProcessing
+                ? (en ? '🚀 Save & Restart Current' : '🚀 保存并重跑当前生成')
+                : (en ? 'Save Changes' : '保存修改');
+        }
+        if (saveContBtn) {
+            saveContBtn.style.display = (!NTCState.isProcessing && hasPending) ? 'inline-block' : 'none';
+            saveContBtn.textContent = en ? '🚀 Save & Continue' : '🚀 保存并继续生成';
+        }
+    }
+
+    function updateOpenModalActionButtons() {
+        updateLoreModalActionButtons();
+        updateChapterModalActionButtons();
+    }
+
+    function renderLoreConflictPanel(highlight = false, checkCat = '', checkName = '') {
+        const panel = document.getElementById('ntc-lore-conflict-panel');
+        if (!panel) return null;
+        const info = getLoreConflictInfo(checkCat, checkName);
+        if (!info) {
+            panel.style.display = 'none';
+            panel.innerHTML = '';
+            return null;
+        }
+        const en = ntcIsEn();
+        const chunkSuffix = info.chunkTitle
+            ? (en ? `, latest: "${info.chunkTitle}"` : `，最新至「${info.chunkTitle}」`)
+            : '';
+        let headline = '';
+        if (info.kind === 'deleted') {
+            headline = en
+                ? `⚠️ Entry Removed in Background (${info.bgChunksDelta} chunk(s) progressed${chunkSuffix})`
+                : `⚠️ 后台版本冲突：在您编辑期间该条目已被移除（后台推进 ${info.bgChunksDelta} 块${chunkSuffix}）`;
+        } else if (info.kind === 'created_in_bg') {
+            headline = en
+                ? `⚠️ Same-Name Entry Created in Background (${info.versionDelta} version(s)${chunkSuffix})`
+                : `⚠️ 后台已新增同名条目「${info.name}」（共 ${info.versionDelta} 个版本${chunkSuffix}）`;
+        } else {
+            headline = en
+                ? `⚠️ Background Updated This Entry ${info.versionDelta} Version(s) (${info.bgChunksDelta} chunk(s) progressed${chunkSuffix})`
+                : `⚠️ 后台在您编辑期间已将该条目更新了 ${info.versionDelta} 个版本（后台推进 ${info.bgChunksDelta} 块${chunkSuffix}）`;
+        }
+
+        const subHint = info.kind === 'deleted'
+            ? (en
+                ? 'You can still force-save your current draft to restore it and restart the active generation.'
+                : '您可确认以当前编辑内容重新保存，并立即以最新状态重跑当前生成。')
+            : (en
+                ? 'Latest background version is shown below for comparison. You can load it to edit, append it into your draft below to merge, or save your current draft as authoritative and restart generation:'
+                : '为避免直接覆盖后台新提取的设定，下方已展示后台最新版本（支持直接选中复制）。您可以载入新版本来改、追加到下方编辑框合并，或以您当前编辑为准直接保存并发送请求：');
+
+        const latestBlock = info.kind === 'deleted' ? '' : `
+            <div style="margin-top:8px;font-size:12px;color:#ffe082;">
+                <b>${en ? 'Latest Keywords: ' : '后台最新关键词：'}</b>${escHtml(info.latestKeywords.join(', ') || '-')}
+            </div>
+            <textarea readonly rows="5" style="width:100%;box-sizing:border-box;margin:6px 0 8px;padding:8px 10px;background:rgba(0,0,0,0.42);border:1px solid rgba(255,193,7,0.38);border-radius:6px;color:#ffe9a8;font-size:12px;line-height:1.5;resize:vertical;">${escHtml(info.latestContent)}</textarea>
+        `;
+
+        const btnsHtml = info.kind === 'deleted'
+            ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:6px;">
+                <button type="button" class="ntc-mini-btn" style="background:rgba(46,204,113,0.22);border-color:rgba(46,204,113,0.55);color:#a5f3c4;" onclick="NTC.saveLoreFromModal(true)">${en ? '🚀 Save My Edit & Restart' : '🚀 以我当前编辑保存并重跑'}</button>
+            </div>`
+            : `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px;">
+                <button type="button" class="ntc-mini-btn" style="background:rgba(255,193,7,0.22);border-color:rgba(255,193,7,0.55);color:#ffe082;" onclick="NTC.loadLatestLoreIntoEditor()">${en ? '📥 Load Latest Version' : '📥 载入最新版本继续改'}</button>
+                <button type="button" class="ntc-mini-btn" style="background:rgba(52,152,219,0.22);border-color:rgba(52,152,219,0.55);color:#90caf9;" onclick="NTC.appendLatestLoreToEditor()">${en ? '🔀 Append Latest Below to Merge' : '🔀 追加最新版本到下方合并'}</button>
+                <button type="button" class="ntc-mini-btn" style="background:rgba(46,204,113,0.22);border-color:rgba(46,204,113,0.55);color:#a5f3c4;" onclick="NTC.saveLoreFromModal(true)">${en ? '🚀 Use My Edit & Save/Restart' : '🚀 以我当前编辑为准，保存并重跑'}</button>
+            </div>`;
+
+        panel.innerHTML = `
+            <div style="font-weight:700;color:#ffd54f;font-size:13px;margin-bottom:4px;">${escHtml(headline)}</div>
+            <div style="font-size:12px;color:#e6d6a8;line-height:1.45;">${escHtml(subHint)}</div>
+            ${latestBlock}
+            ${btnsHtml}
+        `;
+        panel.style.display = 'block';
+        if (highlight) {
+            panel.style.boxShadow = '0 0 0 2px rgba(255,193,7,0.85)';
+            panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            setTimeout(() => { if (panel) panel.style.boxShadow = ''; }, 1400);
+        }
+        return info;
+    }
+
+    function loadLatestLoreIntoEditor() {
+        const info = getLoreConflictInfo();
+        if (!info || info.kind === 'deleted') return;
+        const kwInp = document.getElementById('ntc-lore-keywords');
+        const contentTa = document.getElementById('ntc-lore-content');
+        if (kwInp) kwInp.value = info.latestKeywords.join(', ');
+        if (contentTa) contentTa.value = info.latestContent;
+        _editingLoreOrigCat = info.cat;
+        _editingLoreOrigName = info.name;
+        _editingLoreBaseline = {
+            isNew: false,
+            cat: info.cat,
+            name: info.name,
+            keywords: [...info.latestKeywords],
+            content: info.latestContent,
+            rev: info.latestRev,
+            bgRev: Number(NTCState._bgRevision) || 0
+        };
+        renderLoreConflictPanel();
+    }
+
+    function appendLatestLoreToEditor() {
+        const info = getLoreConflictInfo();
+        if (!info || info.kind === 'deleted') return;
+        const en = ntcIsEn();
+        const kwInp = document.getElementById('ntc-lore-keywords');
+        const contentTa = document.getElementById('ntc-lore-content');
+        if (kwInp) {
+            const curKws = kwInp.value.split(/[,，\n]/).map(s => s.trim()).filter(Boolean);
+            kwInp.value = Array.from(new Set([...curKws, ...info.latestKeywords])).join(', ');
+        }
+        if (contentTa) {
+            const sep = `\n\n--- [${en ? 'Latest Background Version' : '后台最新版本'}${info.chunkTitle ? ` · ${info.chunkTitle}` : ''}] ---\n`;
+            contentTa.value = (contentTa.value || '').trimEnd() + sep + info.latestContent;
+            contentTa.scrollTop = contentTa.scrollHeight;
+        }
+        _editingLoreOrigCat = info.cat;
+        _editingLoreOrigName = info.name;
+        _editingLoreBaseline = {
+            isNew: false,
+            cat: info.cat,
+            name: info.name,
+            keywords: [...info.latestKeywords],
+            content: info.latestContent,
+            rev: info.latestRev,
+            bgRev: Number(NTCState._bgRevision) || 0
+        };
+        renderLoreConflictPanel();
+    }
+
+    function closeLoreModal() {
+        const modal = document.getElementById('ntc-lore-modal');
+        if (modal) modal.style.display = 'none';
+        _editingLoreOrigCat = '';
+        _editingLoreOrigName = '';
+        _editingLoreBaseline = null;
+        const panel = document.getElementById('ntc-lore-conflict-panel');
+        if (panel) { panel.style.display = 'none'; panel.innerHTML = ''; }
+    }
+
+    // 后台每次完成分块提交后，若作者正打开编辑弹窗，实时检测并刷新版本冲突面板
+    function refreshOpenModalConflictNotice() {
+        const loreModal = document.getElementById('ntc-lore-modal');
+        if (loreModal && loreModal.style.display !== 'none' && _editingLoreBaseline) {
+            renderLoreConflictPanel(false);
+        }
+        const chModal = document.getElementById('ntc-chapter-modal');
+        if (chModal && chModal.style.display !== 'none' && _editingChapterBaseline) {
+            renderChapterConflictPanel(false);
+        }
+    }
+
+    function openLoreModal(cat = '', entryName = '') {
+        const modal = document.getElementById('ntc-lore-modal');
+        if (!modal) return;
+        const en = ntcIsEn();
+        const isEdit = Boolean(cat && entryName && NTCState.extracted.lore?.[cat]?.[entryName]);
+        _editingLoreOrigCat = isEdit ? cat : '';
+        _editingLoreOrigName = isEdit ? entryName : '';
+
+        const item = isEdit ? NTCState.extracted.lore[cat][entryName] : { keywords: [], content: '', includeInWorldbook: true, _rev: 0 };
+
+        // 汇总全部可选分类（默认模板 + 已提取出的自定义分类）
+        const catSet = new Set(NTCState.loreCategories.map(c => c.name));
+        Object.keys(NTCState.extracted.lore || {}).forEach(c => catSet.add(c));
+        if (cat) catSet.add(cat);
+        const catArr = Array.from(catSet);
+        const targetCat = cat || catArr[0] || '角色详情';
+
+        _editingLoreBaseline = isEdit
+            ? {
+                isNew: false,
+                cat,
+                name: entryName,
+                keywords: Array.isArray(item.keywords) ? [...item.keywords] : [],
+                content: String(item.content || ''),
+                rev: Number(item._rev) || 0,
+                bgRev: Number(NTCState._bgRevision) || 0
+            }
+            : {
+                isNew: true,
+                cat: targetCat,
+                name: '',
+                keywords: [],
+                content: '',
+                rev: 0,
+                bgRev: Number(NTCState._bgRevision) || 0
+            };
+
+        const titleEl = document.getElementById('ntc-lore-modal-title');
+        if (titleEl) {
+            titleEl.textContent = isEdit
+                ? (en ? `Edit Lore Entry: ${entryName}` : `编辑设定条目：${entryName}`)
+                : (en ? 'Add Lore Entry' : '手动新增设定条目');
+        }
+
+        const catSel = document.getElementById('ntc-lore-category');
+        if (catSel) {
+            const catEnMap = {
+                '角色详情': 'Characters',
+                '角色一览': 'Character Cast',
+                '世界观与舞台背景': 'Worldview & Setting',
+                '地点与场景': 'Locations & Scenes',
+                '组织与势力': 'Organizations & Factions',
+                '道具与能力体系': 'Items & Abilities',
+                '特殊规则与伏笔': 'Special Rules & Foreshadowing',
+            };
+            catSel.innerHTML = catArr.map(c => {
+                const disp = (en && catEnMap[c]) ? catEnMap[c] : c;
+                return `<option value="${escHtml(c)}" ${c === targetCat ? 'selected' : ''}>${escHtml(disp)}</option>`;
+            }).join('');
+        }
+
+        const nameInp = document.getElementById('ntc-lore-name');
+        if (nameInp) nameInp.value = isEdit ? entryName : '';
+
+        const incCb = document.getElementById('ntc-lore-included');
+        if (incCb) incCb.checked = item.includeInWorldbook !== false;
+
+        const kwInp = document.getElementById('ntc-lore-keywords');
+        if (kwInp) kwInp.value = (item.keywords || []).join(', ');
+
+        const contentTa = document.getElementById('ntc-lore-content');
+        if (contentTa) contentTa.value = item.content || '';
+
+        const delBtn = document.getElementById('ntc-lore-delete-btn');
+        if (delBtn) delBtn.style.display = isEdit ? 'inline-block' : 'none';
+
+        renderLoreConflictPanel();
+        updateLoreModalActionButtons();
+        modal.style.display = 'flex';
+    }
+
+    async function saveLoreFromModal(forceOverwrite = false, startIfPaused = false) {
+        const en = ntcIsEn();
+        const targetCat = (document.getElementById('ntc-lore-category')?.value || '').trim();
+        const newName = (document.getElementById('ntc-lore-name')?.value || '').trim();
+        const included = document.getElementById('ntc-lore-included')?.checked !== false;
+        const kwRaw = document.getElementById('ntc-lore-keywords')?.value || '';
+        const content = document.getElementById('ntc-lore-content')?.value || '';
+
+        if (!targetCat) {
+            alert(en ? 'Please choose a category.' : '请选择所属分类！');
+            return false;
+        }
+        if (!newName) {
+            alert(en ? 'Entry name cannot be empty.' : '条目名称不能为空！');
+            return false;
+        }
+
+        // 若后台在编辑期间已更新了该条目，先拦截并展示最新版本供作者合并/确认，绝不静默覆盖！
+        if (!forceOverwrite) {
+            const conflict = getLoreConflictInfo(targetCat, newName);
+            if (conflict) {
+                renderLoreConflictPanel(true, targetCat, newName);
+                return false;
+            }
+        }
+
+        const keywords = Array.from(new Set(kwRaw.split(/[,，\n]/).map(s => s.trim()).filter(Boolean)));
+        if (!keywords.length) keywords.push(newName);
+
+        if (!NTCState.extracted.lore[targetCat]) NTCState.extracted.lore[targetCat] = {};
+
+        // 如果重命名或跨分类移动，清理旧键（若目标已存在同名条目先提示）
+        const movedOrRenamed = _editingLoreOrigName && (_editingLoreOrigCat !== targetCat || _editingLoreOrigName !== newName);
+        if (movedOrRenamed && NTCState.extracted.lore[targetCat][newName]) {
+            if (!confirm(en ? `An entry named "${newName}" already exists in "${targetCat}". Overwrite it?` : `分类「${targetCat}」下已存在同名条目「${newName}」，是否覆盖？`)) {
+                return false;
+            }
+        }
+        const prevRev = Number(
+            NTCState.extracted.lore[targetCat][newName]?._rev
+            ?? NTCState.extracted.lore[_editingLoreOrigCat]?.[_editingLoreOrigName]?._rev
+            ?? 0
+        ) || 0;
+        if (movedOrRenamed && NTCState.extracted.lore[_editingLoreOrigCat]) {
+            delete NTCState.extracted.lore[_editingLoreOrigCat][_editingLoreOrigName];
+            if (Object.keys(NTCState.extracted.lore[_editingLoreOrigCat]).length === 0) {
+                delete NTCState.extracted.lore[_editingLoreOrigCat];
+            }
+        }
+
+        NTCState.extracted.lore[targetCat][newName] = {
+            keywords,
+            content,
+            includeInWorldbook: included,
+            _rev: prevRev + 1,
+            _updatedByChunk: en ? 'Manual edit' : '手动修改'
+        };
+
+        closeLoreModal();
+        await saveProgressToDB();
+        renderExtractionPreview();
+        renderProcessingUI();
+        if (NTCState.activeStep === 2) renderStep2Preview();
+        triggerRestartActiveGeneration(`${targetCat}/${newName}`, startIfPaused);
+        return true;
+    }
+
+    async function deleteLoreEntry(cat, entryName) {
+        const en = ntcIsEn();
+        if (!NTCState.extracted.lore?.[cat]?.[entryName]) return;
+        if (!confirm(en ? `Delete lore entry "${entryName}" (${cat})?` : `确定删除设定条目「${entryName}」（${cat}）吗？`)) return;
+        delete NTCState.extracted.lore[cat][entryName];
+        if (Object.keys(NTCState.extracted.lore[cat]).length === 0) {
+            delete NTCState.extracted.lore[cat];
+        }
+        await saveProgressToDB();
+        renderExtractionPreview();
+        renderProcessingUI();
+        if (NTCState.activeStep === 2) renderStep2Preview();
+        triggerRestartActiveGeneration(en ? `Deleted ${entryName}` : `删除条目 ${entryName}`, false);
+    }
+
+    async function deleteLoreFromModal() {
+        if (!_editingLoreOrigCat || !_editingLoreOrigName) return;
+        const cat = _editingLoreOrigCat;
+        const name = _editingLoreOrigName;
+        await deleteLoreEntry(cat, name);
+        if (!NTCState.extracted.lore?.[cat]?.[name]) {
+            closeLoreModal();
+        }
+    }
+
+    async function toggleLoreIncluded(cat, entryName, checked) {
+        const item = NTCState.extracted.lore?.[cat]?.[entryName];
+        if (!item) return;
+        item.includeInWorldbook = Boolean(checked);
+        await saveProgressToDB();
+        renderExtractionPreview();
+        if (NTCState.activeStep === 2) renderStep2Preview();
+    }
+
+    async function toggleCategoryLoreIncluded(cat) {
+        const entries = NTCState.extracted.lore?.[cat];
+        if (!entries) return;
+        const vals = Object.values(entries);
+        const allChecked = vals.every(v => v && v.includeInWorldbook !== false);
+        vals.forEach(v => { if (v) v.includeInWorldbook = !allChecked; });
+        await saveProgressToDB();
+        renderExtractionPreview();
+        if (NTCState.activeStep === 2) renderStep2Preview();
+    }
+
+    async function setAllLoreIncluded(flag) {
+        Object.values(NTCState.extracted.lore || {}).forEach(entries => {
+            Object.values(entries || {}).forEach(item => {
+                if (item) item.includeInWorldbook = Boolean(flag);
+            });
+        });
+        await saveProgressToDB();
+        renderExtractionPreview();
+        if (NTCState.activeStep === 2) renderStep2Preview();
+    }
+
+    async function toggleChapterIncluded(idx, checked) {
+        const ch = NTCState.extracted.plot.chapters[idx];
+        if (!ch) return;
+        ch.includeInWorldbook = Boolean(checked);
+        await saveProgressToDB();
+        renderExtractionPreview();
+        if (NTCState.activeStep === 2) renderStep2Preview();
+    }
+
+    async function setAllChaptersIncluded(flag) {
+        (NTCState.extracted.plot.chapters || []).forEach(ch => {
+            if (ch) ch.includeInWorldbook = Boolean(flag);
+        });
+        await saveProgressToDB();
+        renderExtractionPreview();
+        if (NTCState.activeStep === 2) renderStep2Preview();
     }
 
     function applyUserRolePreset(mode) {
@@ -3600,7 +4873,10 @@ ${refPlotText}`;
                 renderProcessingUI();
                 renderExtractionPreview();
                 renderGreetingsUI();
+                if (NTCState.activeStep === 2) renderStep2Preview();
                 if (NTCState.epubChapters.length) renderEpubList();
+                updateOpenModalActionButtons();
+                refreshOpenModalConflictNotice();
             } catch (e) {}
         },
         switchStep,
@@ -3610,18 +4886,23 @@ ${refPlotText}`;
         splitBySizeAndPrepare,
         prepareEpubChunks,
         startExtraction: runExtractionLoop,
-        pauseExtraction: () => { NTCState.isPaused = true; },
+        pauseExtraction,
         retryFailed: () => {
             NTCState.chunks.forEach(c => { if (c.status === 'failed') c.status = 'pending'; });
             runExtractionLoop();
         },
         resetWorkspace: async () => {
             if (!confirm('确定清空当前「小说转剧情卡」的队列与已提取数据吗？（自定义分类配置会保留）')) return;
+            if (NTCState.isProcessing || NTCState._abortController) {
+                await pauseExtraction();
+            }
             NTCState.fileName = '';
             NTCState.rawText = '';
             NTCState.epubChapters = [];
             NTCState.chunks = [];
             NTCState.currentIndex = 0;
+            NTCState._bgRevision = 0;
+            NTCState._lastBgChunkTitle = '';
             NTCState.extracted = { bookTitle: '', plot: { chapters: [] }, lore: {} };
             NTCState.framework.cardName = '';
             NTCState.framework.firstMes = '';
@@ -3640,6 +4921,16 @@ ${refPlotText}`;
                 await saveProgressToDB();
                 renderLoreCategoriesUI();
             }
+        },
+        toggleExtractPlot: async (checked) => {
+            NTCState.extractPlot = Boolean(checked);
+            // 当关闭提取剧情大纲时，同步默认关闭打包剧情大纲开关；重新勾选提取时同步打开
+            NTCState.framework.includePlotInWorldbook = Boolean(checked);
+            const cb = document.getElementById('ntc-include-plot-wb');
+            if (cb) cb.checked = Boolean(checked);
+            await saveProgressToDB();
+            renderLoreCategoriesUI();
+            if (NTCState.activeStep === 2) renderStep2Preview();
         },
         toggleStrictCategories: async (checked) => {
             NTCState.strictCategories = checked;
@@ -3669,6 +4960,9 @@ ${refPlotText}`;
             renderEpubList();
         },
         openChapterModal,
+        closeChapterModal,
+        loadLatestChapterIntoEditor,
+        mergeLatestChapterIntoEditor,
         addChapterModalPhase,
         removeChapterModalPhase,
         addChapterModalScene,
@@ -3676,11 +4970,29 @@ ${refPlotText}`;
         saveChapterFromModal,
         deleteChapterFromModal,
         deleteChapter: async (idx) => {
-            if (!confirm(`确定删除章节 ${NTCState.extracted.plot.chapters[idx]?.id} 吗？`)) return;
+            const en = ntcIsEn();
+            if (!confirm(en ? `Delete chapter ${NTCState.extracted.plot.chapters[idx]?.id}?` : `确定删除章节 ${NTCState.extracted.plot.chapters[idx]?.id} 吗？`)) return;
+            const label = NTCState.extracted.plot.chapters[idx]?.id || '';
             NTCState.extracted.plot.chapters.splice(idx, 1);
             await saveProgressToDB();
             renderExtractionPreview();
+            renderProcessingUI();
+            if (NTCState.activeStep === 2) renderStep2Preview();
+            triggerRestartActiveGeneration(en ? `Deleted ${label}` : `删除章节 ${label}`, false);
         },
+        toggleChapterIncluded,
+        setAllChaptersIncluded,
+        openLoreModal,
+        closeLoreModal,
+        loadLatestLoreIntoEditor,
+        appendLatestLoreToEditor,
+        saveLoreFromModal,
+        deleteLoreFromModal,
+        deleteLoreEntry,
+        toggleLoreIncluded,
+        toggleCategoryLoreIncluded,
+        setAllLoreIncluded,
+        _getState: () => NTCState,
         exportExtractedData,
         importExtractedData,
         openHistoryModal,
@@ -3770,6 +5082,7 @@ ${refPlotText}`;
             renderStep2Preview();
         },
         refreshPreview: renderStep2Preview,
+        previewCard: assembleCharacterCard,
         saveCardToLibrary,
         exportCardV3Json
     };

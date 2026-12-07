@@ -5968,6 +5968,15 @@
                   data-i18n="restore-default">恢复默认</button>
               </span>
             </h3>
+            <div style="margin-bottom:10px;padding:9px 12px;border-radius:7px;background:rgba(230,126,34,0.08);border:1px solid rgba(230,126,34,0.28);">
+              <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:13px;font-weight:600;color:#ffd099;">
+                <input type="checkbox" id="ntc-extract-plot" checked onchange="NTC.toggleExtractPlot(this.checked)">
+                <span data-i18n="ntc-extract-plot-label">📖 提取剧情章节细纲（取消勾选则仅提取世界书设定，大幅节省 Token）</span>
+              </label>
+              <div id="ntc-extract-plot-hint" style="margin-top:4px;font-size:12px;color:#bbb;">
+                同时提取剧情章节细纲与设定世界书（支持动态章节推进；后续仍可在预览区或步骤 2 手动取消记入世界书）。
+              </div>
+            </div>
             <div id="ntc-categories-list" class="ntc-cat-grid"></div>
           </div>
 
@@ -6255,12 +6264,22 @@
                 <span class="ntc-section-num">3</span><span data-i18n="ntc-s2-card3-title">导出角色卡</span>
               </span>
             </h3>
-            <div class="ntc-notice-bar">
+            <div id="ntc-lwb-notice-bar" class="ntc-notice-bar">
               <span data-i18n-html="ntc-lwb-notice">运行前提：在 SillyTavern 的 <b>扩展设置 → 小白X</b> 中开启「变量管理 → <b>2.0
                   (state)</b>」与「<b>循环任务</b>」。</span>
               <span onclick="openLWBInstallTutorial(false)" data-i18n="ntc-install-tutorial-btn"
                 style="font-size: 12px; color: #3498db; cursor: pointer; border: 1px solid #3498db; padding: 3px 10px; border-radius: 4px; white-space: nowrap;">📦
                 安装教程 &amp; 必看</span>
+            </div>
+            <div style="display:flex;flex-direction:column;gap:8px;padding:10px 12px;border-radius:8px;background:rgba(255,255,255,0.035);border:1px solid rgba(255,255,255,0.1);margin-top:10px;">
+              <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:13px;color:#f3f4f6;">
+                <input type="checkbox" id="ntc-include-plot-wb" checked onchange="NTC.refreshPreview()">
+                <span data-i18n="ntc-include-plot-wb-label">📖 将剧情分析大纲与动态切章引擎记入世界书（取消勾选则切为自由剧情模式，不消耗大纲 Token）</span>
+              </label>
+              <label style="display:inline-flex;align-items:center;gap:7px;cursor:pointer;font-size:12.5px;color:#bbb;">
+                <input type="checkbox" id="ntc-include-xb-framework" checked onchange="NTC.refreshPreview()">
+                <span data-i18n="ntc-include-xb-framework-label">⚙️ 注入小白X 2.0 状态变量与循环任务（取消剧情大纲后可同时取消此项，导出零插件依赖的纯静态设定卡）</span>
+              </label>
             </div>
             <div id="ntc-card-assembly-preview"></div>
             <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-top:16px;">
@@ -6337,6 +6356,8 @@
         <h3 id="ntc-ch-modal-title" style="color:var(--primary-color);margin-top:0;margin-bottom:12px;"
           data-i18n="ntc-ch-modal-title">编辑章节</h3>
         <div style="overflow-y:auto;padding-right:4px;flex:1;">
+          <div id="ntc-ch-conflict-panel"
+            style="display:none;margin-bottom:12px;padding:12px 14px;background:rgba(255,193,7,0.12);border:1px solid rgba(255,193,7,0.48);border-radius:8px;transition:box-shadow 0.25s;"></div>
           <div style="display:grid;grid-template-columns:160px 1fr;gap:10px;margin-bottom:10px;">
             <div class="ntc-field">
               <label data-i18n="ntc-ch-id-label">章节编号</label>
@@ -6366,13 +6387,67 @@
           <div id="ntc-ch-phases-editor" style="display:flex;flex-direction:column;gap:10px;"></div>
         </div>
         <div
-          style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:14px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.1);">
+          style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.1);">
           <button type="button" class="ntc-mini-btn danger" onclick="NTC.deleteChapterFromModal()"
             data-i18n="ntc-ch-delete-btn">删除本章</button>
-          <div style="display:flex;gap:10px;">
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-left:auto;">
             <button type="button" class="cancel-btn" data-i18n="cancel"
-              onclick="document.getElementById('ntc-chapter-modal').style.display='none'">取消</button>
-            <button type="button" class="action-btn" onclick="NTC.saveChapterFromModal()"
+              onclick="NTC.closeChapterModal()">取消</button>
+            <button type="button" id="ntc-ch-save-continue-btn" class="ntc-btn-secondary" style="display:none;"
+              onclick="NTC.saveChapterFromModal(false, true)">🚀 保存并继续生成</button>
+            <button type="button" id="ntc-ch-save-btn" class="action-btn" onclick="NTC.saveChapterFromModal()"
+              data-i18n="save-changes">保存修改</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 小说转卡：设定条目编辑/新增弹窗 -->
+    <div id="ntc-lore-modal" class="modal-overlay" style="display:none;z-index:10050;">
+      <div class="modal-content" style="max-width:680px;width:94%;max-height:88vh;display:flex;flex-direction:column;">
+        <h3 id="ntc-lore-modal-title" style="color:var(--primary-color);margin-top:0;margin-bottom:12px;"
+          data-i18n="ntc-lore-modal-title">编辑设定条目</h3>
+        <div style="overflow-y:auto;padding-right:4px;flex:1;">
+          <div id="ntc-lore-conflict-panel"
+            style="display:none;margin-bottom:12px;padding:12px 14px;background:rgba(255,193,7,0.12);border:1px solid rgba(255,193,7,0.48);border-radius:8px;transition:box-shadow 0.25s;"></div>
+          <div class="ntc-row-2" style="margin-bottom:10px;">
+            <div class="ntc-field">
+              <label data-i18n="ntc-lore-name-label">条目名称</label>
+              <input type="text" id="ntc-lore-name" data-i18n-placeholder="ntc-lore-name-placeholder"
+                placeholder="例如：角色全名 / 地点名称">
+            </div>
+            <div class="ntc-field">
+              <label data-i18n="ntc-lore-cat-label">所属分类</label>
+              <select id="ntc-lore-category"></select>
+            </div>
+          </div>
+          <div class="ntc-field" style="margin-bottom:10px;">
+            <label data-i18n="ntc-lore-keywords-label">触发关键词（逗号分隔）</label>
+            <input type="text" id="ntc-lore-keywords" data-i18n-placeholder="ntc-lore-keywords-placeholder"
+              placeholder="例如：全名, 别名, 绰号">
+          </div>
+          <div style="margin-bottom:10px;">
+            <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;color:#ccc;">
+              <input type="checkbox" id="ntc-lore-included" checked>
+              <span data-i18n="ntc-lore-included-label">记入导出的世界书</span>
+            </label>
+          </div>
+          <div class="ntc-field" style="margin-bottom:8px;">
+            <label data-i18n="ntc-lore-content-label">条目正文内容</label>
+            <textarea id="ntc-lore-content" rows="9" data-i18n-placeholder="ntc-lore-content-placeholder"
+              placeholder="编辑或补充该条目的设定详情（建议使用 **字段名**: 结构）..."></textarea>
+          </div>
+        </div>
+        <div
+          style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-top:14px;padding-top:10px;border-top:1px solid rgba(255,255,255,0.1);">
+          <button type="button" id="ntc-lore-delete-btn" class="ntc-mini-btn danger" onclick="NTC.deleteLoreFromModal()"
+            data-i18n="ntc-lore-delete-btn">删除此条目</button>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin-left:auto;">
+            <button type="button" class="ntc-btn-secondary" data-i18n="cancel"
+              onclick="NTC.closeLoreModal()">取消</button>
+            <button type="button" id="ntc-lore-save-continue-btn" class="ntc-btn-secondary" style="display:none;"
+              onclick="NTC.saveLoreFromModal(false, true)">🚀 保存并继续生成</button>
+            <button type="button" id="ntc-lore-save-btn" class="ntc-btn-primary" onclick="NTC.saveLoreFromModal()"
               data-i18n="save-changes">保存修改</button>
           </div>
         </div>
@@ -8038,6 +8113,19 @@
         'ntc-ch-phases-title': '动态阶段与场景',
         'ntc-ch-add-phase': '+ 新增阶段',
         'ntc-ch-delete-btn': '删除本章',
+        'ntc-extract-plot-label': '📖 提取剧情章节细纲（取消勾选则仅提取世界书设定，大幅节省 Token）',
+        'ntc-include-plot-wb-label': '📖 将剧情分析大纲与动态切章引擎记入世界书（取消勾选则切为自由剧情模式，不消耗大纲 Token）',
+        'ntc-include-xb-framework-label': '⚙️ 注入小白X 2.0 状态变量与循环任务（取消剧情大纲后可同时取消此项，导出零插件依赖的纯静态设定卡）',
+        'ntc-lore-modal-title': '编辑设定条目',
+        'ntc-lore-name-label': '条目名称',
+        'ntc-lore-name-placeholder': '例如：角色全名 / 地点名称',
+        'ntc-lore-cat-label': '所属分类',
+        'ntc-lore-keywords-label': '触发关键词（逗号分隔）',
+        'ntc-lore-keywords-placeholder': '例如：全名, 别名, 绰号',
+        'ntc-lore-included-label': '记入导出的世界书',
+        'ntc-lore-content-label': '条目正文内容',
+        'ntc-lore-content-placeholder': '编辑或补充该条目的设定详情（建议使用 **字段名**: 结构）...',
+        'ntc-lore-delete-btn': '删除此条目',
 
         // 双开对比
         'dp-toggle-open': '🪟 双开对比',
@@ -9010,6 +9098,19 @@
         'ntc-ch-phases-title': 'Dynamic Phases & Scenes',
         'ntc-ch-add-phase': '+ Add Phase',
         'ntc-ch-delete-btn': 'Delete Chapter',
+        'ntc-extract-plot-label': '📖 Extract Plot Chapter Outlines (uncheck for lore-only extraction to save tokens)',
+        'ntc-include-plot-wb-label': '📖 Write Plot Outlines & Dynamic Chapter Engine to Worldbook (uncheck for Free Roam mode to save tokens)',
+        'ntc-include-xb-framework-label': '⚙️ Inject LittleWhiteBox 2.0 Variables & Tasks (uncheck along with Plot Outlines to export a pure static card)',
+        'ntc-lore-modal-title': 'Edit Lore Entry',
+        'ntc-lore-name-label': 'Entry Name',
+        'ntc-lore-name-placeholder': 'e.g., Character Full Name / Location',
+        'ntc-lore-cat-label': 'Category',
+        'ntc-lore-keywords-label': 'Trigger Keywords (comma-separated)',
+        'ntc-lore-keywords-placeholder': 'e.g., Full Name, Alias, Nickname',
+        'ntc-lore-included-label': 'Include in exported Worldbook',
+        'ntc-lore-content-label': 'Entry Content',
+        'ntc-lore-content-placeholder': 'Edit or supplement lore details (recommended **Field**: format)...',
+        'ntc-lore-delete-btn': 'Delete Entry',
 
         // Dual Pane
         'dp-toggle-open': '🪟 Dual Pane',
